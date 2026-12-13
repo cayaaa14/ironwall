@@ -4,115 +4,85 @@ Manajer firewall `nftables` multi-server berbasis Rust (Control Plane + Pull Age
 
 > Roadmap implementasi aplikasi web & pull agent tersedia di [GitHub Issues](https://github.com/wardix/ironwall/issues/7).
 
-## Isi Direktori
+## Arsitektur & Isi Direktori
 
+- `crates/ironwall-shared` — Domain models, validasi anti-injeksi IP/CIDR/port, dan penandatanganan/verifikasi Ed25519 + SHA-256.
+- `crates/ironwall-server` — Control Plane (SQLite + SQLx, 3-layer set inheritance resolver, MiniJinja `nftables.conf` generator, Agent API, Web UI Axum + Askama, Hybrid Admin Auth Google OIDC + Argon2id).
+- `crates/ironwall-agent` — Pull Agent (Ed25519 signature verification, anti-downgrade, `nft -c -f` validation, atomic apply, dead-man's switch rollback, dan telemetri `journalctl` / `nft -j`).
+- `deploy/` — Unit systemd hardened (`ironwall-agent.service`, `ironwall-server.service`), contoh reverse proxy HTTPS (`Caddyfile`, `nginx-ironwall.conf`), script onboarding (`install-agent.sh`), dan harness uji netfilter (`e2e-verify.sh`).
 - `nftables.conf` — Baseline template utama ruleset `nftables` (`table inet filter`).
-- `AGENTS.md` — Pedoman pengembangan & protokol wajib TDD (Red → Green → Refactor) untuk AI coding agent.
+- `AGENTS.md` — Pedoman pengembangan & protokol wajib TDD (Red → Green → Refactor).
 
-## Fitur Utama `nftables.conf`
+## Deployment Control Plane (`ironwall-server`)
 
-- **Dual-stack (`inet`)**: Menangani IPv4 dan IPv6 dalam satu tabel.
+### 1. Konfigurasi Environment Variable
+
+`ironwall-server` membaca konfigurasi dari environment (misalnya melalui `/etc/ironwall-server/env` pada unit `deploy/systemd/ironwall-server.service`):
+
+| Variable | Default | Keterangan |
+| :--- | :--- | :--- |
+| `IRONWALL_BIND_ADDR` | `127.0.0.1:8080` | Alamat bind HTTP internal (dibalik reverse proxy TLS) |
+| `IRONWALL_DATABASE_URL` | `sqlite://ironwall.db` | Lokasi database SQLite Control Plane |
+| `IRONWALL_KEY_PATH` | `/var/lib/ironwall-server/signing.key` | Path private key Ed25519 (otomatis dibuat mode `0600`) |
+| `IRONWALL_ALLOWED_ADMIN_EMAILS` | *(kosong)* | Daftar email admin (dipisah koma) untuk allowlist Google SSO |
+| `IRONWALL_ALLOWED_HOSTED_DOMAINS` | *(kosong)* | Daftar domain Google Workspace (`hd`) yang diizinkan |
+| `IRONWALL_PASSWORD_AUTH_ENABLED` | `true` | Aktifkan/nonaktifkan fallback login password Argon2id (`true`/`false`) |
+| `IRONWALL_COOKIE_SECURE` | `true` | Flag `Secure` pada session cookie (set `true` di balik HTTPS) |
+| `GOOGLE_CLIENT_ID` | *(opsional)* | OAuth2 Client ID untuk Google SSO (OIDC + PKCE) |
+| `GOOGLE_CLIENT_SECRET` | *(opsional)* | OAuth2 Client Secret untuk Google SSO |
+| `GOOGLE_REDIRECT_URI` | *(opsional)* | Callback URL (mis. `https://ironwall.example.internal/auth/google/callback`) |
+
+### 2. Membuat Admin Fallback & Menjalankan Service
+
+```bash
+# Buat akun admin lokal (Argon2id) jika password fallback digunakan
+ironwall-server create-admin admin@example.com 'GantiPasswordKuat!' sqlite:///var/lib/ironwall-server/ironwall.db
+
+# Pasang dan aktifkan service Control Plane (bind ke 127.0.0.1:8080)
+sudo install -m 0644 deploy/systemd/ironwall-server.service /etc/systemd/system/ironwall-server.service
+sudo systemctl daemon-reload
+sudo systemctl enable --now ironwall-server.service
+```
+
+### 3. Reverse Proxy HTTPS & Pembatasan Jaringan Manajemen
+
+`ironwall-server` sengaja hanya listen pada `127.0.0.1:8080`. Gunakan salah satu contoh konfigurasi reverse proxy TLS dengan pembatasan subnet manajemen/VPN:
+- **Caddy**: `deploy/proxy/Caddyfile`
+- **Nginx**: `deploy/proxy/nginx-ironwall.conf`
+
+## Registrasi Node & Instalasi Pull Agent (`ironwall-agent`)
+
+1. Login ke Web UI Control Plane, buka **Dashboard → Register New Server**, masukkan `name` dan `hostname`.
+2. Salin snippet `config.toml` yang ditampilkan satu kali (berisi `agent_token` dan `verifying_key_hex`) ke file konfigurasi target server.
+3. Jalankan script onboarding di target server Linux:
+
+```bash
+sudo ./deploy/scripts/install-agent.sh /path/to/ironwall-agent /path/to/config.toml
+sudo systemctl start ironwall-agent.service
+sudo systemctl status ironwall-agent.service
+```
+
+Unit `deploy/systemd/ironwall-agent.service` menjalankan agent sebagai user non-root `ironwall` dengan `CapabilityBoundingSet=CAP_NET_ADMIN`, `AmbientCapabilities=CAP_NET_ADMIN`, `NoNewPrivileges=yes`, `ProtectSystem=strict`, dan grup `systemd-journal` untuk membaca log kernel.
+
+Untuk verifikasi end-to-end pada VM/container dengan netfilter aktif:
+
+```bash
+sudo ./deploy/scripts/e2e-verify.sh /etc/nftables.conf
+```
+
+## Fitur Utama Baseline `nftables.conf`
+
+- **Dual-stack (`inet`)**: Menangani IPv4 dan IPv6 dalam satu tabel (`table inet filter`).
 - **Default Policy**: `policy drop` pada chain `input` dan `forward`; `policy accept` pada chain `output`.
-- **Balasan Koneksi Keluar & Paket Invalid**: Menggunakan `ct state established,related accept` di `chain input` agar paket balasan koneksi keluar (seperti `curl`, `apt`, DNS) tetap diterima, serta `ct state invalid drop` untuk membuang paket invalid/rusak lebih awal.
-- **Akses SSH & Port Knocking**: Mengizinkan koneksi SSH pada `SSH_PORT` (default `22`) dari `staff_ips`, `office_ips`, atau `bastion_ips` (beserta pasangan IPv6-nya). Untuk IP baru yang belum terdaftar, percobaan `ssh -p 2222` (`SSH_KNOCK_PORT`) akan di-reject pada 3 percobaan pertama dan pada percobaan ke-4 (jeda antar-percobaan maks. 30 detik) langsung **diterima (`accept`)** ke `sshd` di port `2222` serta membuka akses ke port `22` & `2222` selama 1 jam (`knock_allowed_ips` / `knock_allowed_ipv6`); IP lain ditolak dengan `reject with tcp reset`.
-- **Monitoring (SNMP & Exporter)**: Mengizinkan port di `metrics_tcp_ports` dan `SNMP_PORT` (default UDP `161`) hanya dari IP/subnet di `monitoring_ips` / `monitoring_ipv6`.
-- **Layanan Internal (`internal_tcp_ports` & `internal_client_ips` / `internal_client_ipv6`)**: Membatasi akses ke port layanan internal (seperti MySQL, PostgreSQL, Redis) hanya untuk IP di `internal_client_ips` / `internal_client_ipv6`, dan menolak IP lainnya (serta trafik TCP lain yang tidak diizinkan) dengan `reject with tcp reset`.
-- **Port Trap / Auto-Ban (`trap_tcp_ports` & `banned_ips` / `banned_ipv6`)**: Jika ada IP yang mencoba terhubung ke port umpan di `trap_tcp_ports` (layanan yang tidak dijalankan), IP tersebut otomatis dimasukkan ke `banned_ips` / `banned_ipv6` selama **8 menit** (`timeout 8m`) dan seluruh koneksinya ditolak (`reject with tcp reset` untuk TCP, `drop` untuk lainnya). IP di `staff_ips`, `office_ips`, dan `bastion_ips` (beserta versi IPv6-nya) dikecualikan dari auto-ban agar tidak terblokir jika salah ketik port.
-- **Audit Log Terbatas**: Keberhasilan port knocking (`nft-knock-ok: `), penolakan akses ke `@internal_tcp_ports` (`nft-internal-deny: `), dan pemblokiran port trap (`nft-trap-ban: `) dicatat ke kernel log dengan `limit rate 10/minute`.
-- **Layanan Publik**: Menggunakan named `set` `public_tcp_ports` (default `{ 80, 443 }`) dan opsi `public_udp_ports`, sehingga bisa diubah secara dinamis tanpa reload penuh.
-- **ICMP & ICMPv6**: Ping dibatasi (`10/second`), sedangkan pesan error penting dan *Neighbor Discovery* (IPv6) diizinkan agar konektivitas tetap normal.
-- **Whitelist IP Staff (`staff_ips`) & Kantor (`office_ips`)**: Named `set` aktif untuk mengumpulkan IP/subnet staff dan kantor pusat/cabang (`flags interval`, mendukung IP tunggal maupun CIDR) dan dapat diubah saat runtime. Tersedia juga opsi `staff_ipv6` & `office_ipv6` untuk IPv6.
+- **Akses SSH & Port Knocking**: Whitelist `staff_ips`, `office_ips`, `bastion_ips` (IPv4/IPv6) dan port knocking (`SSH_KNOCK_PORT` → `knock_allowed_ips` 1 jam).
+- **Monitoring & Layanan Internal**: Pembatasan `metrics_tcp_ports`/`SNMP_PORT` untuk `monitoring_ips` dan `internal_tcp_ports` untuk `internal_client_ips` (dengan audit log `nft-internal-deny:`).
+- **Port Trap / Auto-Ban**: Percobaan akses ke `trap_tcp_ports` otomatis memblokir IP selama 8 menit (`banned_ips`/`banned_ipv6`, log `nft-trap-ban:`).
 
-## Cara Penggunaan
-
-### 1. Sesuaikan Konfigurasi di `nftables.conf`
-
-Edit `SSH_PORT`, `SSH_KNOCK_PORT`, `SNMP_PORT`, atau isi `set public_tcp_ports` di `nftables.conf` sesuai kebutuhan server Anda:
-
-```nft
-define SSH_PORT = 22
-define SSH_KNOCK_PORT = 2222
-define SNMP_PORT = 161
-
-set public_tcp_ports {
-    type inet_service
-    flags interval
-    elements = { 80, 443 }
-}
-```
-
-Untuk menambah/menghapus port atau IP staff saat runtime tanpa reload seluruh ruleset:
+## Pengembangan & Pengujian (Rootless & Offline)
 
 ```bash
-sudo nft add element inet filter public_tcp_ports { 8080 }
-sudo nft delete element inet filter public_tcp_ports { 80 }
-
-sudo nft add element inet filter staff_ips { 203.0.113.10 }
-sudo nft delete element inet filter staff_ips { 203.0.113.10 }
-
-sudo nft add element inet filter office_ips { 198.51.100.0/24 }
-sudo nft delete element inet filter office_ips { 198.51.100.0/24 }
-
-sudo nft add element inet filter bastion_ips { 203.0.113.50 }
-sudo nft delete element inet filter bastion_ips { 203.0.113.50 }
-
-sudo nft add element inet filter metrics_tcp_ports { 9100 }
-sudo nft delete element inet filter metrics_tcp_ports { 9100 }
-
-sudo nft add element inet filter monitoring_ips { 10.10.20.5 }
-sudo nft delete element inet filter monitoring_ips { 10.10.20.5 }
-
-sudo nft add element inet filter internal_tcp_ports { 3306, 5432, 6379 }
-sudo nft add element inet filter internal_client_ips { 10.10.1.5 }
-
-sudo nft add element inet filter trap_tcp_ports { 23, 445, 3389 }
-```
-
-### 2. Validasi Sintaks (Dry-Run)
-
-```bash
-sudo nft -c -f nftables.conf
-```
-
-### 3. Terapkan Ruleset
-
-```bash
-# Backup ruleset aktif terlebih dahulu (opsional, disarankan jika mengedit via SSH)
-{ echo "flush ruleset"; sudo nft list ruleset; } > /tmp/nftables-backup.nft
-
-# Terapkan konfigurasi
-sudo nft -f nftables.conf
-```
-
-### 4. Konfigurasi `sshd` Pendamping (untuk Port Knocking)
-
-Agar percobaan ke-4 pada port `2222` langsung tersambung ke SSH, pastikan `sshd` listen di port `22` dan `2222` (misalnya melalui drop-in `/etc/ssh/sshd_config.d/99-ports.conf`):
-
-```ini
-Port 22
-Port 2222
-```
-
-Validasi lalu reload `sshd`:
-
-```bash
-sudo sshd -t && sudo systemctl reload ssh
-```
-
-### 5. Pasang Permanen ke Sistem
-
-```bash
-sudo install -m 644 nftables.conf /etc/nftables.conf
-sudo systemctl enable --now nftables
-```
-
-### 6. Memantau Log & Set Dinamis
-
-```bash
-# Melihat log port knocking dan auto-ban
-sudo journalctl -k | grep "nft-"
-
-# Melihat IP yang sedang di-ban atau lolos port knocking
-sudo nft list set inet filter banned_ips
-sudo nft list set inet filter knock_allowed_ips
+cargo fmt --check
+cargo clippy --all-targets -- -D warnings
+cargo test --workspace
+bash scripts/ci-guardrails.sh
 ```

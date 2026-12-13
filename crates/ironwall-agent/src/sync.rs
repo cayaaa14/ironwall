@@ -64,6 +64,14 @@ where
         &self.state
     }
 
+    pub fn nft(&self) -> &N {
+        &self.nft
+    }
+
+    pub fn client(&self) -> &C {
+        &self.client
+    }
+
     /// Executes a single pull-verify-apply-confirm cycle.
     pub async fn sync_once(&mut self) -> Result<SyncOutcome, AgentError> {
         let manifest = self
