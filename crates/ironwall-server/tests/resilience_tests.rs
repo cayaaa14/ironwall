@@ -1,3 +1,7 @@
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+mod common;
+
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -7,8 +11,6 @@ use axum::extract::State;
 use axum::http::{header, Method, Request, StatusCode};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use base64::Engine;
 use ed25519_dalek::SigningKey;
 use http_body_util::BodyExt;
 use ironwall_server::app::build_combined_router;
@@ -21,63 +23,11 @@ use ironwall_server::rollout::RolloutService;
 use ironwall_server::web::{build_web_router, WebState};
 use ironwall_shared::models::KernelEventKind;
 use jsonwebtoken::{encode, Algorithm, EncodingKey, Header};
-use rsa::pkcs8::EncodePrivateKey;
-use rsa::traits::PublicKeyParts;
-use rsa::RsaPrivateKey;
 use serde::Serialize;
 use serde_json::json;
 use tempfile::tempdir;
 use tokio::net::TcpListener;
 use tower::ServiceExt;
-
-fn extract_cookie(res: &axum::http::Response<Body>) -> String {
-    res.headers()
-        .get_all(header::SET_COOKIE)
-        .iter()
-        .filter_map(|v| v.to_str().ok())
-        .map(|s| s.split(';').next().unwrap_or("").to_string())
-        .collect::<Vec<_>>()
-        .join("; ")
-}
-
-fn extract_csrf_from_html(html: &str) -> String {
-    let marker = "name=\"_csrf\" value=\"";
-    let start = html.find(marker).expect("csrf hidden input missing") + marker.len();
-    let end = html[start..].find('"').unwrap() + start;
-    html[start..end].to_string()
-}
-
-fn extract_agent_token(html: &str) -> String {
-    let marker = "agent_token = \"";
-    let start = html.find(marker).expect("agent_token missing") + marker.len();
-    let end = html[start..].find('"').unwrap() + start;
-    html[start..end].to_string()
-}
-
-mod rand_core_compat {
-    use rsa::rand_core::{CryptoRng, Error, RngCore};
-    pub struct OsRng;
-    impl RngCore for OsRng {
-        fn next_u32(&mut self) -> u32 {
-            let mut b = [0u8; 4];
-            self.fill_bytes(&mut b);
-            u32::from_le_bytes(b)
-        }
-        fn next_u64(&mut self) -> u64 {
-            let mut b = [0u8; 8];
-            self.fill_bytes(&mut b);
-            u64::from_le_bytes(b)
-        }
-        fn fill_bytes(&mut self, dest: &mut [u8]) {
-            getrandom::getrandom(dest).expect("getrandom");
-        }
-        fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), Error> {
-            getrandom::getrandom(dest)
-                .map_err(|_| Error::from(core::num::NonZeroU32::new(1).unwrap()))
-        }
-    }
-    impl CryptoRng for OsRng {}
-}
 
 #[derive(Clone)]
 struct RotatingOidcState {
@@ -102,11 +52,7 @@ struct IdClaims {
 }
 
 fn generate_rsa_and_token(issuer: &str, kid: &str) -> (String, String, String) {
-    let mut rng = rand_core_compat::OsRng;
-    let priv_key = RsaPrivateKey::new(&mut rng, 2048).unwrap();
-    let n_b64 = URL_SAFE_NO_PAD.encode(priv_key.n().to_bytes_be());
-    let e_b64 = URL_SAFE_NO_PAD.encode(priv_key.e().to_bytes_be());
-    let pem = priv_key.to_pkcs8_pem(rsa::pkcs8::LineEnding::LF).unwrap();
+    let (n_b64, e_b64, pem) = common::generate_rsa_jwk_and_pem();
     let exp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()
@@ -255,7 +201,7 @@ async fn sqlite_session_persists_across_router_restarts() {
         .await
         .unwrap();
     assert_eq!(login_res.status(), StatusCode::SEE_OTHER);
-    let cookie = extract_cookie(&login_res);
+    let cookie = common::extract_cookie(&login_res);
 
     // Simulate full process restart: new Repository & new Router
     let repo2 = Repository::connect(&db_url).await.unwrap();
@@ -367,7 +313,7 @@ async fn login_rate_limiter_token_rotation_healthz_wal_and_pruning() {
         .await
         .unwrap();
     assert_eq!(login_res.status(), StatusCode::SEE_OTHER);
-    let cookie = extract_cookie(&login_res);
+    let cookie = common::extract_cookie(&login_res);
 
     let dash = app
         .clone()
@@ -389,7 +335,7 @@ async fn login_rate_limiter_token_rotation_healthz_wal_and_pruning() {
             .to_vec(),
     )
     .unwrap();
-    let csrf = extract_csrf_from_html(&dash_html);
+    let csrf = common::extract_csrf_from_html(&dash_html);
 
     // 4. Register server & rotate agent_token
     let reg = app
@@ -409,7 +355,7 @@ async fn login_rate_limiter_token_rotation_healthz_wal_and_pruning() {
         .unwrap();
     let reg_html =
         String::from_utf8(reg.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap();
-    let old_token = extract_agent_token(&reg_html);
+    let old_token = common::extract_agent_token(&reg_html);
     let srv_id = repo.list_servers().await.unwrap()[0].id;
 
     let rot = app
@@ -428,7 +374,7 @@ async fn login_rate_limiter_token_rotation_healthz_wal_and_pruning() {
     assert_eq!(rot.status(), StatusCode::OK);
     let rot_html =
         String::from_utf8(rot.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap();
-    let new_token = extract_agent_token(&rot_html);
+    let new_token = common::extract_agent_token(&rot_html);
     assert_ne!(old_token, new_token);
 
     // Old token must be rejected with 401

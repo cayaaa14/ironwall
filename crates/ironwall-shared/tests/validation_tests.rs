@@ -1,3 +1,5 @@
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
 use ironwall_shared::models::{IpFamily, SetName};
 use ironwall_shared::validation::{
     validate_ip_or_cidr, validate_port_spec, validate_set_entry, ValidatedPortSpec, ValidationError,

@@ -1,9 +1,12 @@
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+mod common;
+
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use async_trait::async_trait;
 use axum::http::StatusCode;
 use axum::routing::get;
 use axum::{Json, Router};
@@ -12,12 +15,9 @@ use ironwall_agent::config::AgentConfig;
 use ironwall_agent::http_client::HttpControlPlaneClient;
 use ironwall_agent::logs::SystemLogCollector;
 use ironwall_agent::sync::{AgentState, SyncEngine, SyncOutcome};
-use ironwall_agent::traits::{AgentError, ControlPlaneClient, NftExecutor};
+use ironwall_agent::traits::ControlPlaneClient;
 use ironwall_shared::crypto::{sign_bundle, verifying_key_to_hex, UnsignedConfigBundle};
-use ironwall_shared::models::{
-    AgentConfirmRequest, AgentManifest, AgentTelemetryReport, ApplyMode, SetDelta, SetName,
-    SignedConfigBundle,
-};
+use ironwall_shared::models::ApplyMode;
 use tempfile::tempdir;
 use tokio::net::TcpListener;
 
@@ -48,57 +48,6 @@ verifying_key_hex = "{vk_hex}"
     );
 }
 
-#[derive(Clone)]
-struct OkNft;
-
-#[async_trait]
-impl NftExecutor for OkNft {
-    async fn check(&self, _conf_content: &str) -> Result<(), AgentError> {
-        Ok(())
-    }
-    async fn apply(&self, _conf_content: &str) -> Result<(), AgentError> {
-        Ok(())
-    }
-    async fn snapshot(&self) -> Result<String, AgentError> {
-        Ok("flush ruleset\n".to_string())
-    }
-    async fn apply_delta(&self, _deltas: &[SetDelta]) -> Result<(), AgentError> {
-        Ok(())
-    }
-    async fn list_set_json(&self, _set_name: SetName) -> Result<String, AgentError> {
-        Ok(r#"{"nftables":[]}"#.to_string())
-    }
-}
-
-#[derive(Clone)]
-struct StaticClient {
-    bundle: SignedConfigBundle,
-}
-
-#[async_trait]
-impl ControlPlaneClient for StaticClient {
-    async fn fetch_manifest(
-        &self,
-        _active_sha256: Option<&str>,
-    ) -> Result<AgentManifest, AgentError> {
-        Ok(AgentManifest {
-            revision: self.bundle.revision,
-            config_sha256: self.bundle.config_sha256.clone(),
-            apply_mode: self.bundle.apply_mode,
-            issued_at: self.bundle.issued_at,
-        })
-    }
-    async fn fetch_bundle(&self) -> Result<SignedConfigBundle, AgentError> {
-        Ok(self.bundle.clone())
-    }
-    async fn confirm(&self, _req: &AgentConfirmRequest) -> Result<(), AgentError> {
-        Ok(())
-    }
-    async fn send_telemetry(&self, _report: &AgentTelemetryReport) -> Result<(), AgentError> {
-        Ok(())
-    }
-}
-
 #[tokio::test]
 async fn agent_state_persists_atomically_across_restarts_and_prevents_reapply() {
     let dir = tempdir().unwrap();
@@ -121,10 +70,8 @@ async fn agent_state_persists_atomically_across_restarts_and_prevents_reapply() 
 
     // First run persists state to disk
     let mut engine1 = SyncEngine::new(
-        OkNft,
-        StaticClient {
-            bundle: bundle.clone(),
-        },
+        common::OkMockNft::default(),
+        common::StaticMockClient::new(bundle.clone()),
         verifying_key,
         conf_path.clone(),
         Duration::from_secs(5),
@@ -151,8 +98,8 @@ async fn agent_state_persists_atomically_across_restarts_and_prevents_reapply() 
     );
 
     let mut engine2 = SyncEngine::new(
-        OkNft,
-        StaticClient { bundle },
+        common::OkMockNft::default(),
+        common::StaticMockClient::new(bundle),
         verifying_key,
         conf_path,
         Duration::from_secs(5),

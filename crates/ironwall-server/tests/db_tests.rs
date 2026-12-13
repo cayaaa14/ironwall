@@ -1,3 +1,5 @@
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
 use ironwall_server::db::{
     NewAuditLog, NewConfigRevision, NewGroup, NewSecurityEvent, NewServer, NewSetEntry,
     NewTelemetrySnapshot, Repository,

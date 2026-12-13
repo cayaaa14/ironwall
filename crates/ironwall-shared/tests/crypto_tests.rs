@@ -1,3 +1,5 @@
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
 use ed25519_dalek::SigningKey;
 use ironwall_shared::crypto::{
     sha256_hex, sign_bundle, signing_key_from_hex, verify_bundle, verifying_key_from_hex,

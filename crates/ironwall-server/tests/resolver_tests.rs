@@ -1,3 +1,5 @@
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
 use ironwall_server::resolver::{
     resolve_server_sets, EntryAction, EntryScope, LogicalSet, ScopedSetEntry,
 };

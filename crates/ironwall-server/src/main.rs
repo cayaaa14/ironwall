@@ -1,7 +1,7 @@
 use std::env;
 use std::process::ExitCode;
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use ironwall_server::app::{build_combined_router, ServerConfig};
 use ironwall_server::auth::{create_admin_user, GoogleOidcProvider, OidcProvider};
@@ -98,17 +98,14 @@ async fn run_daemon() -> Result<(), String> {
         None => None,
     };
 
-    // Background periodic pruning of old telemetry snapshots & security events
+    // Background periodic pruning of old telemetry, security events, and expired web sessions
     let prune_repo = repo.clone();
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(PRUNE_INTERVAL);
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             interval.tick().await;
-            let now = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map(|d| i64::try_from(d.as_secs()).unwrap_or(0))
-                .unwrap_or(0);
+            let now = ironwall_shared::now_unix_secs();
             match prune_repo
                 .prune_telemetry_and_events(DEFAULT_RETENTION_DAYS, now)
                 .await
@@ -124,6 +121,15 @@ async fn run_daemon() -> Result<(), String> {
                 Ok(_) => {}
                 Err(err) => {
                     warn!(error = %err, "failed to prune telemetry and security events");
+                }
+            }
+            match prune_repo.prune_expired_sessions(now).await {
+                Ok(pruned_sessions) if pruned_sessions > 0 => {
+                    info!(pruned_sessions, "pruned expired web sessions");
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    warn!(error = %err, "failed to prune expired web sessions");
                 }
             }
         }

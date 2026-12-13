@@ -34,3 +34,6 @@ http-body-util.workspace = true
 rsa = { version = "0.9", features = ["pem"] }
 tempfile.workspace = true
 tower.workspace = true
+
+[lints]
+workspace = true
