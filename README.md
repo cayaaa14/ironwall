@@ -1,10 +1,12 @@
-# Template nftables untuk Linux Server / Host Tunggal
+# Ironwall
 
-Template `nftables` satu file (`inet` family untuk IPv4 + IPv6) yang dirancang untuk server Linux tunggal.
+Manajer firewall `nftables` multi-server berbasis Rust (Control Plane + Pull Agent) dengan baseline template `nftables.conf` satu file (`inet` family untuk IPv4 + IPv6) untuk Linux server.
+
+> Roadmap implementasi aplikasi web & pull agent tersedia di [GitHub Issues](https://github.com/wardix/ironwall/issues/7).
 
 ## Isi Direktori
 
-- `nftables.conf` — Template utama ruleset `nftables` (`table inet filter`).
+- `nftables.conf` — Baseline template utama ruleset `nftables` (`table inet filter`).
 
 ## Fitur Utama `nftables.conf`
 
