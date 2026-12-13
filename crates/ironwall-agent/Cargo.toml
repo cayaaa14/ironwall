@@ -1,0 +1,9 @@
+[package]
+name = "ironwall-agent"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+ironwall-shared = { path = "../ironwall-shared" }

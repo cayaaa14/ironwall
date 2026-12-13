@@ -1,0 +1,22 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/ironwall-shared",
+    "crates/ironwall-server",
+    "crates/ironwall-agent",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+repository = "https://github.com/wardix/ironwall"
+
+[workspace.dependencies]
+ed25519-dalek = { version = "2", default-features = false, features = ["std"] }
+hex = "0.4"
+ipnet = { version = "2", features = ["serde"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+thiserror = "2"
