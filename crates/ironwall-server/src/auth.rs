@@ -1,17 +1,29 @@
+use std::collections::HashMap;
+
 use argon2::password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString};
 use argon2::Argon2;
 use async_trait::async_trait;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::Engine;
+use jsonwebtoken::{decode, decode_header, Algorithm, DecodingKey, Validation};
+use serde::Deserialize;
+use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use thiserror::Error;
 
 use crate::db::{AdminUserRecord, DbError, NewAdminUser, Repository};
+
+/// Default Google OIDC issuer URL.
+pub const GOOGLE_ISSUER_URL: &str = "https://accounts.google.com";
 
 /// Errors returned by authentication, OIDC verification, or password hashing.
 #[derive(Debug, Error)]
 pub enum AuthError {
     #[error("password hashing failed: {0}")]
     PasswordHash(String),
-    #[error("OIDC code exchange failed: {0}")]
+    #[error("OIDC configuration error: {0}")]
+    OidcConfig(String),
+    #[error("OIDC code exchange or token verification failed: {0}")]
     OidcExchange(String),
     #[error("random bytes generation failed: {0}")]
     Random(String),
@@ -100,6 +112,230 @@ pub trait OidcProvider: Send + Sync {
         code: &str,
         pkce_verifier: &str,
     ) -> Result<OidcUserClaims, AuthError>;
+}
+
+/// Configuration for [`GoogleOidcProvider`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GoogleOidcConfig {
+    pub client_id: String,
+    pub client_secret: String,
+    pub redirect_uri: String,
+    pub issuer_url: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct OidcDiscoveryDoc {
+    token_endpoint: String,
+    jwks_uri: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct OidcTokenResponse {
+    id_token: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct JwksDocument {
+    keys: Vec<JwkKey>,
+}
+
+#[derive(Debug, Deserialize)]
+struct JwkKey {
+    kty: String,
+    kid: Option<String>,
+    n: Option<String>,
+    e: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GoogleIdTokenClaims {
+    email: String,
+    #[serde(default)]
+    email_verified: bool,
+    #[serde(default)]
+    hd: Option<String>,
+    #[serde(default)]
+    nonce: String,
+}
+
+fn percent_encode(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for byte in input.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(byte as char);
+            }
+            _ => {
+                out.push_str(&format!("%{:02X}", byte));
+            }
+        }
+    }
+    out
+}
+
+/// Real Google OIDC + PKCE (S256) provider backed by `reqwest` (`rustls-tls`)
+/// and `jsonwebtoken` RS256 JWKS verification (zero OpenSSL).
+#[derive(Debug, Clone)]
+pub struct GoogleOidcProvider {
+    config: GoogleOidcConfig,
+    http: reqwest::Client,
+}
+
+impl GoogleOidcProvider {
+    pub fn new(config: GoogleOidcConfig) -> Result<Self, AuthError> {
+        if config.client_id.trim().is_empty()
+            || config.client_secret.trim().is_empty()
+            || config.redirect_uri.trim().is_empty()
+            || config.issuer_url.trim().is_empty()
+        {
+            return Err(AuthError::OidcConfig(
+                "client_id, client_secret, redirect_uri, and issuer_url must be non-empty"
+                    .to_string(),
+            ));
+        }
+
+        let http = reqwest::Client::builder()
+            .build()
+            .map_err(|err| AuthError::OidcConfig(err.to_string()))?;
+
+        Ok(Self { config, http })
+    }
+
+    fn authorization_endpoint(&self) -> String {
+        let base = self.config.issuer_url.trim_end_matches('/');
+        if base == GOOGLE_ISSUER_URL {
+            format!("{base}/o/oauth2/v2/auth")
+        } else {
+            format!("{base}/auth")
+        }
+    }
+}
+
+#[async_trait]
+impl OidcProvider for GoogleOidcProvider {
+    fn start_login(&self) -> Result<OidcAuthRequest, AuthError> {
+        let state = generate_random_hex(32)?;
+        let nonce = generate_random_hex(32)?;
+
+        let mut verifier_bytes = [0u8; 32];
+        getrandom::getrandom(&mut verifier_bytes)
+            .map_err(|err| AuthError::Random(err.to_string()))?;
+        let pkce_verifier = URL_SAFE_NO_PAD.encode(verifier_bytes);
+        let challenge_digest = Sha256::digest(pkce_verifier.as_bytes());
+        let code_challenge = URL_SAFE_NO_PAD.encode(challenge_digest);
+
+        let auth_endpoint = self.authorization_endpoint();
+        let auth_url = format!(
+            "{auth_endpoint}?response_type=code&scope=openid%20email&client_id={}&redirect_uri={}&state={}&nonce={}&code_challenge={}&code_challenge_method=S256",
+            percent_encode(&self.config.client_id),
+            percent_encode(&self.config.redirect_uri),
+            percent_encode(&state),
+            percent_encode(&nonce),
+            percent_encode(&code_challenge),
+        );
+
+        Ok(OidcAuthRequest {
+            auth_url,
+            state,
+            nonce,
+            pkce_verifier,
+        })
+    }
+
+    async fn exchange_code(
+        &self,
+        code: &str,
+        pkce_verifier: &str,
+    ) -> Result<OidcUserClaims, AuthError> {
+        let issuer = self.config.issuer_url.trim_end_matches('/');
+        let discovery_url = format!("{issuer}/.well-known/openid-configuration");
+        let discovery: OidcDiscoveryDoc = self
+            .http
+            .get(&discovery_url)
+            .send()
+            .await
+            .map_err(|err| AuthError::OidcExchange(format!("discovery request failed: {err}")))?
+            .error_for_status()
+            .map_err(|err| AuthError::OidcExchange(format!("discovery HTTP error: {err}")))?
+            .json()
+            .await
+            .map_err(|err| AuthError::OidcExchange(format!("invalid discovery JSON: {err}")))?;
+
+        let mut form = HashMap::new();
+        form.insert("grant_type", "authorization_code");
+        form.insert("code", code);
+        form.insert("client_id", self.config.client_id.as_str());
+        form.insert("client_secret", self.config.client_secret.as_str());
+        form.insert("redirect_uri", self.config.redirect_uri.as_str());
+        form.insert("code_verifier", pkce_verifier);
+
+        let token_resp: OidcTokenResponse = self
+            .http
+            .post(&discovery.token_endpoint)
+            .form(&form)
+            .send()
+            .await
+            .map_err(|err| AuthError::OidcExchange(format!("token request failed: {err}")))?
+            .error_for_status()
+            .map_err(|err| AuthError::OidcExchange(format!("token HTTP error: {err}")))?
+            .json()
+            .await
+            .map_err(|err| AuthError::OidcExchange(format!("invalid token JSON: {err}")))?;
+
+        let header = decode_header(&token_resp.id_token)
+            .map_err(|err| AuthError::OidcExchange(format!("invalid JWT header: {err}")))?;
+
+        let jwks: JwksDocument = self
+            .http
+            .get(&discovery.jwks_uri)
+            .send()
+            .await
+            .map_err(|err| AuthError::OidcExchange(format!("JWKS request failed: {err}")))?
+            .error_for_status()
+            .map_err(|err| AuthError::OidcExchange(format!("JWKS HTTP error: {err}")))?
+            .json()
+            .await
+            .map_err(|err| AuthError::OidcExchange(format!("invalid JWKS JSON: {err}")))?;
+
+        let jwk = jwks
+            .keys
+            .iter()
+            .find(|k| {
+                k.kty == "RSA"
+                    && match (&header.kid, &k.kid) {
+                        (Some(expected), Some(actual)) => expected == actual,
+                        (None, _) => true,
+                        _ => false,
+                    }
+            })
+            .ok_or_else(|| AuthError::OidcExchange("matching RSA JWK not found".to_string()))?;
+
+        let (Some(n), Some(e)) = (jwk.n.as_deref(), jwk.e.as_deref()) else {
+            return Err(AuthError::OidcExchange(
+                "RSA JWK missing n or e components".to_string(),
+            ));
+        };
+
+        let decoding_key = DecodingKey::from_rsa_components(n, e)
+            .map_err(|err| AuthError::OidcExchange(format!("invalid RSA key: {err}")))?;
+
+        let mut validation = Validation::new(Algorithm::RS256);
+        validation.set_audience(&[self.config.client_id.as_str()]);
+        validation.set_issuer(&[issuer]);
+
+        let token_data =
+            decode::<GoogleIdTokenClaims>(&token_resp.id_token, &decoding_key, &validation)
+                .map_err(|err| {
+                    AuthError::OidcExchange(format!("ID token verification failed: {err}"))
+                })?;
+
+        Ok(OidcUserClaims {
+            email: token_data.claims.email,
+            email_verified: token_data.claims.email_verified,
+            hosted_domain: token_data.claims.hd,
+            nonce: token_data.claims.nonce,
+        })
+    }
 }
 
 /// Generates a cryptographically random hex-encoded token of `byte_len` bytes.

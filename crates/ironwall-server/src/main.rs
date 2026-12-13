@@ -1,8 +1,13 @@
 use std::env;
 use std::process::ExitCode;
+use std::sync::Arc;
 
-use ironwall_server::auth::create_admin_user;
+use ironwall_server::app::{build_combined_router, ServerConfig};
+use ironwall_server::auth::{create_admin_user, GoogleOidcProvider, OidcProvider};
 use ironwall_server::db::Repository;
+use ironwall_server::keys::KeyManager;
+use ironwall_server::rollout::RolloutService;
+use tokio::net::TcpListener;
 
 #[tokio::main]
 async fn main() -> ExitCode {
@@ -33,12 +38,22 @@ async fn main() -> ExitCode {
         }
     }
 
-    println!(
-        "ironwall-server {} (protocol v{})",
-        env!("CARGO_PKG_VERSION"),
-        ironwall_shared::PROTOCOL_VERSION
-    );
-    ExitCode::SUCCESS
+    if args.len() >= 2 && matches!(args[1].as_str(), "--version" | "-V") {
+        println!(
+            "ironwall-server {} (protocol v{})",
+            env!("CARGO_PKG_VERSION"),
+            ironwall_shared::PROTOCOL_VERSION
+        );
+        return ExitCode::SUCCESS;
+    }
+
+    match run_daemon().await {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("ironwall-server exited with error: {err}");
+            ExitCode::FAILURE
+        }
+    }
 }
 
 async fn run_create_admin(db_url: &str, email: &str, password: &str) -> Result<i64, String> {
@@ -50,4 +65,62 @@ async fn run_create_admin(db_url: &str, email: &str, password: &str) -> Result<i
         .await
         .map_err(|e| e.to_string())?;
     Ok(user.id)
+}
+
+async fn run_daemon() -> Result<(), String> {
+    let config = ServerConfig::from_env().map_err(|e| e.to_string())?;
+    let repo = Repository::connect(&config.database_url)
+        .await
+        .map_err(|e| e.to_string())?;
+    repo.run_migrations().await.map_err(|e| e.to_string())?;
+
+    let keys = Arc::new(KeyManager::load_or_generate(&config.key_path).map_err(|e| e.to_string())?);
+    let rollout = RolloutService::new(repo.clone(), Arc::clone(&keys));
+
+    let oidc: Option<Arc<dyn OidcProvider>> = match config.google_oidc {
+        Some(oidc_cfg) => {
+            let provider = GoogleOidcProvider::new(oidc_cfg).map_err(|e| e.to_string())?;
+            Some(Arc::new(provider))
+        }
+        None => None,
+    };
+
+    let app = build_combined_router(repo, keys, rollout, config.auth, oidc);
+    let listener = TcpListener::bind(config.bind_addr)
+        .await
+        .map_err(|e| format!("failed to bind {}: {e}", config.bind_addr))?;
+
+    println!(
+        "ironwall-server {} listening on http://{}",
+        env!("CARGO_PKG_VERSION"),
+        config.bind_addr
+    );
+
+    axum::serve(listener, app)
+        .with_graceful_shutdown(shutdown_signal())
+        .await
+        .map_err(|e| e.to_string())
+}
+
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+
+    #[cfg(unix)]
+    let terminate = async {
+        if let Ok(mut sig) =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        {
+            let _ = sig.recv().await;
+        }
+    };
+
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        () = ctrl_c => {},
+        () = terminate => {},
+    }
 }
