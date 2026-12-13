@@ -7,6 +7,7 @@ Manajer firewall `nftables` multi-server berbasis Rust (Control Plane + Pull Age
 ## Isi Direktori
 
 - `nftables.conf` — Baseline template utama ruleset `nftables` (`table inet filter`).
+- `AGENTS.md` — Pedoman pengembangan & protokol wajib TDD (Red → Green → Refactor) untuk AI coding agent.
 
 ## Fitur Utama `nftables.conf`
 
