@@ -10,6 +10,20 @@ use tokio::process::Command;
 
 use crate::traits::{AgentError, NftExecutor};
 
+/// Wraps raw `nft list ruleset` output with a leading `flush ruleset` line so
+/// applying the snapshot during dead-man's switch rollback atomically replaces
+/// (rather than merges on top of) the broken ruleset.
+pub fn build_rollback_snapshot(raw_ruleset: &str) -> String {
+    let trimmed = raw_ruleset.trim();
+    if trimmed.is_empty() {
+        return "flush ruleset\n".to_string();
+    }
+    if trimmed.starts_with("flush ruleset") {
+        return raw_ruleset.to_string();
+    }
+    format!("flush ruleset\n{raw_ruleset}")
+}
+
 /// Parses elements from `nft -j list set inet filter <set_name>` JSON output.
 pub fn parse_nft_set_elements(
     json_output: &str,
@@ -125,7 +139,8 @@ impl NftExecutor for SystemNftExecutor {
             return Err(AgentError::NftCommand(stderr.trim().to_string()));
         }
 
-        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+        let raw = String::from_utf8_lossy(&output.stdout);
+        Ok(build_rollback_snapshot(&raw))
     }
 
     async fn apply_delta(&self, deltas: &[SetDelta]) -> Result<(), AgentError> {

@@ -1,5 +1,5 @@
 use ironwall_agent::logs::parse_journalctl_json_lines;
-use ironwall_agent::nft::parse_nft_set_elements;
+use ironwall_agent::nft::{build_rollback_snapshot, parse_nft_set_elements};
 use ironwall_shared::models::{KernelEventKind, SetName};
 
 #[test]
@@ -36,6 +36,24 @@ fn parses_nft_json_output_for_banned_and_knock_allowed_sets() {
     }"#;
     let empty_ips = parse_nft_set_elements(empty_fixture, SetName::KnockAllowedIps).unwrap();
     assert!(empty_ips.is_empty());
+}
+
+#[test]
+fn build_rollback_snapshot_prepends_flush_ruleset_without_duplication() {
+    let raw_ruleset = "table inet filter {\n\tchain input {\n\t\tpolicy accept;\n\t}\n}\n";
+    let snapshot = build_rollback_snapshot(raw_ruleset);
+    assert!(
+        snapshot.starts_with("flush ruleset\n"),
+        "snapshot must start with flush ruleset for atomic rollback"
+    );
+    assert!(snapshot.contains("table inet filter {"));
+
+    // Idempotent if flush ruleset is already present
+    let already_flushed = "flush ruleset\ntable inet filter {}\n";
+    assert_eq!(build_rollback_snapshot(already_flushed), already_flushed);
+
+    // Empty ruleset still emits flush ruleset to clear broken rules on rollback
+    assert_eq!(build_rollback_snapshot("   \n"), "flush ruleset\n");
 }
 
 #[test]
