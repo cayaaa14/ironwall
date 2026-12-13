@@ -6,14 +6,33 @@ use std::time::Duration;
 use ed25519_dalek::VerifyingKey;
 use ironwall_shared::crypto::verify_bundle;
 use ironwall_shared::models::{AgentConfirmRequest, ApplyMode, ConfirmStatus};
+use serde::{Deserialize, Serialize};
 
 use crate::traits::{AgentError, ControlPlaneClient, NftExecutor};
 
 /// Local persisted/in-memory sync state of the Pull Agent.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentState {
     pub active_revision: u64,
     pub active_sha256: Option<String>,
+}
+
+impl AgentState {
+    /// Loads persisted [`AgentState`] from `path`, returning `AgentState::default()` if absent.
+    pub fn load_from_file(path: &Path) -> Result<Self, AgentError> {
+        if !path.exists() {
+            return Ok(Self::default());
+        }
+        let raw = fs::read_to_string(path)?;
+        let state: Self = serde_json::from_str(&raw)?;
+        Ok(state)
+    }
+
+    /// Atomically persists [`AgentState`] to `path` via a sibling temporary file + `rename`.
+    pub fn save_to_file(&self, path: &Path) -> Result<(), AgentError> {
+        let serialized = serde_json::to_string_pretty(self)?;
+        persist_atomically(path, &serialized)
+    }
 }
 
 /// Outcome of a single [`SyncEngine::sync_once`] cycle.
@@ -33,6 +52,7 @@ pub struct SyncEngine<N, C> {
     client: C,
     verifying_key: VerifyingKey,
     conf_path: PathBuf,
+    state_path: Option<PathBuf>,
     confirm_timeout: Duration,
     state: AgentState,
 }
@@ -55,9 +75,16 @@ where
             client,
             verifying_key,
             conf_path,
+            state_path: None,
             confirm_timeout,
             state,
         }
+    }
+
+    /// Enables atomic persistence of [`AgentState`] to `state_path` after each applied revision.
+    pub fn with_state_path(mut self, state_path: PathBuf) -> Self {
+        self.state_path = Some(state_path);
+        self
     }
 
     pub fn state(&self) -> &AgentState {
@@ -70,6 +97,13 @@ where
 
     pub fn client(&self) -> &C {
         &self.client
+    }
+
+    fn persist_state_if_configured(&self) -> Result<(), AgentError> {
+        if let Some(path) = &self.state_path {
+            self.state.save_to_file(path)?;
+        }
+        Ok(())
     }
 
     /// Executes a single pull-verify-apply-confirm cycle.
@@ -117,6 +151,7 @@ where
                     .await?;
                 self.state.active_revision = bundle.revision;
                 self.state.active_sha256 = Some(bundle.config_sha256);
+                self.persist_state_if_configured()?;
                 Ok(SyncOutcome::Applied {
                     revision: bundle.revision,
                     mode: ApplyMode::SetDelta,
@@ -182,6 +217,7 @@ where
                         persist_atomically(&self.conf_path, conf)?;
                         self.state.active_revision = bundle.revision;
                         self.state.active_sha256 = Some(bundle.config_sha256);
+                        self.persist_state_if_configured()?;
                         Ok(SyncOutcome::Applied {
                             revision: bundle.revision,
                             mode: ApplyMode::FullReload,
@@ -238,7 +274,7 @@ fn persist_atomically(dest: &Path, content: &str) -> Result<(), AgentError> {
         }
     }
 
-    let tmp_path = dest.with_extension("conf.tmp");
+    let tmp_path = dest.with_extension("tmp");
     {
         let mut file = fs::File::create(&tmp_path)?;
         file.write_all(content.as_bytes())?;

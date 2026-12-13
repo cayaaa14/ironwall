@@ -37,3 +37,5 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "proce
 toml = "0.8"
 tower = { version = "0.5", features = ["util"] }
 tower-sessions = "0.14"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }

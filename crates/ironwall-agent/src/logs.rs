@@ -68,6 +68,7 @@ fn extract_kv<'a>(message: &'a str, key: &str) -> Option<&'a str> {
 pub struct SystemLogCollector {
     journalctl_bin: PathBuf,
     since_window: String,
+    cursor_file: Option<PathBuf>,
 }
 
 impl Default for SystemLogCollector {
@@ -75,6 +76,7 @@ impl Default for SystemLogCollector {
         Self {
             journalctl_bin: PathBuf::from("/usr/bin/journalctl"),
             since_window: "-5min".to_string(),
+            cursor_file: None,
         }
     }
 }
@@ -84,22 +86,41 @@ impl SystemLogCollector {
         Self {
             journalctl_bin,
             since_window,
+            cursor_file: None,
         }
+    }
+
+    /// Configures a persistent `--cursor-file` path so `journalctl` deduplicates events across poll cycles.
+    pub fn with_cursor_file(mut self, path: PathBuf) -> Self {
+        self.cursor_file = Some(path);
+        self
+    }
+
+    /// Builds the exact non-shell argument list passed to `journalctl`.
+    pub fn build_journalctl_args(&self) -> Vec<String> {
+        let mut args = vec![
+            "-k".to_string(),
+            "-o".to_string(),
+            "json".to_string(),
+            "--no-pager".to_string(),
+        ];
+        if let Some(cursor) = &self.cursor_file {
+            args.push("--cursor-file".to_string());
+            args.push(cursor.display().to_string());
+        } else {
+            args.push("--since".to_string());
+            args.push(self.since_window.clone());
+        }
+        args
     }
 }
 
 #[async_trait]
 impl LogCollector for SystemLogCollector {
     async fn read_kernel_events(&self) -> Result<Vec<KernelEvent>, AgentError> {
+        let args = self.build_journalctl_args();
         let output = Command::new(&self.journalctl_bin)
-            .args([
-                "-k",
-                "-o",
-                "json",
-                "--no-pager",
-                "--since",
-                &self.since_window,
-            ])
+            .args(&args)
             .output()
             .await
             .map_err(|err| {

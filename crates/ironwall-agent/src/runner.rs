@@ -150,7 +150,7 @@ where
                 }
                 _ = interval.tick() => {
                     if let Err(err) = self.run_cycle().await {
-                        eprintln!("ironwall-agent cycle error: {err}");
+                        tracing::warn!(error = %err, "ironwall-agent cycle failed");
                     }
                 }
             }

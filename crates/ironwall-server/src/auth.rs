@@ -1,4 +1,6 @@
 use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use argon2::password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString};
 use argon2::Argon2;
@@ -10,11 +12,14 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use thiserror::Error;
+use tokio::sync::RwLock;
 
 use crate::db::{AdminUserRecord, DbError, NewAdminUser, Repository};
 
 /// Default Google OIDC issuer URL.
 pub const GOOGLE_ISSUER_URL: &str = "https://accounts.google.com";
+
+const OIDC_CACHE_TTL: Duration = Duration::from_secs(300);
 
 /// Errors returned by authentication, OIDC verification, or password hashing.
 #[derive(Debug, Error)]
@@ -123,7 +128,7 @@ pub struct GoogleOidcConfig {
     pub issuer_url: String,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 struct OidcDiscoveryDoc {
     token_endpoint: String,
     jwks_uri: String,
@@ -134,17 +139,24 @@ struct OidcTokenResponse {
     id_token: String,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 struct JwksDocument {
     keys: Vec<JwkKey>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 struct JwkKey {
     kty: String,
     kid: Option<String>,
     n: Option<String>,
     e: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+struct CachedOidcMetadata {
+    discovery: OidcDiscoveryDoc,
+    jwks: JwksDocument,
+    fetched_at: Instant,
 }
 
 #[derive(Debug, Deserialize)]
@@ -173,12 +185,14 @@ fn percent_encode(input: &str) -> String {
     out
 }
 
-/// Real Google OIDC + PKCE (S256) provider backed by `reqwest` (`rustls-tls`)
+/// Real Google OIDC + PKCE (S256) provider backed by `reqwest` (`rustls-tls`),
+/// explicit timeouts, TTL discovery/JWKS cache with automatic key-rotation refresh,
 /// and `jsonwebtoken` RS256 JWKS verification (zero OpenSSL).
 #[derive(Debug, Clone)]
 pub struct GoogleOidcProvider {
     config: GoogleOidcConfig,
     http: reqwest::Client,
+    cache: Arc<RwLock<Option<CachedOidcMetadata>>>,
 }
 
 impl GoogleOidcProvider {
@@ -195,10 +209,16 @@ impl GoogleOidcProvider {
         }
 
         let http = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(5))
+            .timeout(Duration::from_secs(10))
             .build()
             .map_err(|err| AuthError::OidcConfig(err.to_string()))?;
 
-        Ok(Self { config, http })
+        Ok(Self {
+            config,
+            http,
+            cache: Arc::new(RwLock::new(None)),
+        })
     }
 
     fn authorization_endpoint(&self) -> String {
@@ -208,6 +228,78 @@ impl GoogleOidcProvider {
         } else {
             format!("{base}/auth")
         }
+    }
+
+    async fn fetch_metadata(&self) -> Result<CachedOidcMetadata, AuthError> {
+        let issuer = self.config.issuer_url.trim_end_matches('/');
+        let discovery_url = format!("{issuer}/.well-known/openid-configuration");
+        let discovery: OidcDiscoveryDoc = self
+            .http
+            .get(&discovery_url)
+            .send()
+            .await
+            .map_err(|err| AuthError::OidcExchange(format!("discovery request failed: {err}")))?
+            .error_for_status()
+            .map_err(|err| AuthError::OidcExchange(format!("discovery HTTP error: {err}")))?
+            .json()
+            .await
+            .map_err(|err| AuthError::OidcExchange(format!("invalid discovery JSON: {err}")))?;
+
+        let jwks = self.fetch_jwks(&discovery.jwks_uri).await?;
+        Ok(CachedOidcMetadata {
+            discovery,
+            jwks,
+            fetched_at: Instant::now(),
+        })
+    }
+
+    async fn fetch_jwks(&self, jwks_uri: &str) -> Result<JwksDocument, AuthError> {
+        self.http
+            .get(jwks_uri)
+            .send()
+            .await
+            .map_err(|err| AuthError::OidcExchange(format!("JWKS request failed: {err}")))?
+            .error_for_status()
+            .map_err(|err| AuthError::OidcExchange(format!("JWKS HTTP error: {err}")))?
+            .json()
+            .await
+            .map_err(|err| AuthError::OidcExchange(format!("invalid JWKS JSON: {err}")))
+    }
+
+    async fn get_or_load_metadata(&self) -> Result<CachedOidcMetadata, AuthError> {
+        {
+            let guard = self.cache.read().await;
+            if let Some(cached) = guard.as_ref() {
+                if cached.fetched_at.elapsed() < OIDC_CACHE_TTL {
+                    return Ok(cached.clone());
+                }
+            }
+        }
+        let fresh = self.fetch_metadata().await?;
+        let mut guard = self.cache.write().await;
+        *guard = Some(fresh.clone());
+        Ok(fresh)
+    }
+
+    async fn refresh_jwks(&self, jwks_uri: &str) -> Result<JwksDocument, AuthError> {
+        let fresh_jwks = self.fetch_jwks(jwks_uri).await?;
+        let mut guard = self.cache.write().await;
+        if let Some(cached) = guard.as_mut() {
+            cached.jwks = fresh_jwks.clone();
+            cached.fetched_at = Instant::now();
+        }
+        Ok(fresh_jwks)
+    }
+
+    fn find_rsa_jwk<'a>(jwks: &'a JwksDocument, kid: Option<&str>) -> Option<&'a JwkKey> {
+        jwks.keys.iter().find(|k| {
+            k.kty == "RSA"
+                && match (kid, k.kid.as_deref()) {
+                    (Some(expected), Some(actual)) => expected == actual,
+                    (None, _) => true,
+                    _ => false,
+                }
+        })
     }
 }
 
@@ -248,18 +340,7 @@ impl OidcProvider for GoogleOidcProvider {
         pkce_verifier: &str,
     ) -> Result<OidcUserClaims, AuthError> {
         let issuer = self.config.issuer_url.trim_end_matches('/');
-        let discovery_url = format!("{issuer}/.well-known/openid-configuration");
-        let discovery: OidcDiscoveryDoc = self
-            .http
-            .get(&discovery_url)
-            .send()
-            .await
-            .map_err(|err| AuthError::OidcExchange(format!("discovery request failed: {err}")))?
-            .error_for_status()
-            .map_err(|err| AuthError::OidcExchange(format!("discovery HTTP error: {err}")))?
-            .json()
-            .await
-            .map_err(|err| AuthError::OidcExchange(format!("invalid discovery JSON: {err}")))?;
+        let metadata = self.get_or_load_metadata().await?;
 
         let mut form = HashMap::new();
         form.insert("grant_type", "authorization_code");
@@ -271,7 +352,7 @@ impl OidcProvider for GoogleOidcProvider {
 
         let token_resp: OidcTokenResponse = self
             .http
-            .post(&discovery.token_endpoint)
+            .post(&metadata.discovery.token_endpoint)
             .form(&form)
             .send()
             .await
@@ -285,29 +366,13 @@ impl OidcProvider for GoogleOidcProvider {
         let header = decode_header(&token_resp.id_token)
             .map_err(|err| AuthError::OidcExchange(format!("invalid JWT header: {err}")))?;
 
-        let jwks: JwksDocument = self
-            .http
-            .get(&discovery.jwks_uri)
-            .send()
-            .await
-            .map_err(|err| AuthError::OidcExchange(format!("JWKS request failed: {err}")))?
-            .error_for_status()
-            .map_err(|err| AuthError::OidcExchange(format!("JWKS HTTP error: {err}")))?
-            .json()
-            .await
-            .map_err(|err| AuthError::OidcExchange(format!("invalid JWKS JSON: {err}")))?;
+        let mut jwks = metadata.jwks;
+        if Self::find_rsa_jwk(&jwks, header.kid.as_deref()).is_none() {
+            // Auto-refresh JWKS when Google rotates signing keys (new `kid`)
+            jwks = self.refresh_jwks(&metadata.discovery.jwks_uri).await?;
+        }
 
-        let jwk = jwks
-            .keys
-            .iter()
-            .find(|k| {
-                k.kty == "RSA"
-                    && match (&header.kid, &k.kid) {
-                        (Some(expected), Some(actual)) => expected == actual,
-                        (None, _) => true,
-                        _ => false,
-                    }
-            })
+        let jwk = Self::find_rsa_jwk(&jwks, header.kid.as_deref())
             .ok_or_else(|| AuthError::OidcExchange("matching RSA JWK not found".to_string()))?;
 
         let (Some(n), Some(e)) = (jwk.n.as_deref(), jwk.e.as_deref()) else {

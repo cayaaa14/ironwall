@@ -18,6 +18,9 @@ AmbientCapabilities=CAP_NET_ADMIN
 NoNewPrivileges=yes
 
 # Filesystem & kernel hardening
+# Note: /etc remains strictly read-only; agent writes nftables.conf, state.json,
+# and journal.cursor atomically under /var/lib/ironwall-agent, while
+# /etc/nftables.conf includes "/var/lib/ironwall-agent/nftables.conf".
 ProtectSystem=strict
 ProtectHome=yes
 PrivateTmp=yes
@@ -28,7 +31,7 @@ RestrictNamespaces=yes
 LockPersonality=yes
 MemoryDenyWriteExecute=yes
 ReadOnlyPaths=/etc/ironwall-agent
-ReadWritePaths=/etc/nftables.conf /var/lib/ironwall-agent
+ReadWritePaths=/var/lib/ironwall-agent
 
 [Install]
 WantedBy=multi-user.target

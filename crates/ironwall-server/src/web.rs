@@ -1,18 +1,21 @@
+use std::collections::HashMap;
 use std::str::FromStr;
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::Mutex;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use crate::session_store::SqliteSessionStore;
 use askama::Template;
 use axum::extract::{Form, Path, Query, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{Html, IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
-use axum::Router;
+use axum::{Json, Router};
 use ironwall_shared::models::{SetDelta, SetName};
 use ironwall_shared::validation::validate_ip_or_cidr;
 use serde::Deserialize;
 use tower_sessions::cookie::SameSite;
-use tower_sessions::{MemoryStore, Session, SessionManagerLayer};
+use tower_sessions::{Session, SessionManagerLayer};
 
 use crate::auth::{
     constant_time_eq, generate_random_hex, verify_password, AuthConfig, OidcProvider,
@@ -28,6 +31,50 @@ const SESSION_OIDC_STATE: &str = "oidc_state";
 const SESSION_OIDC_NONCE: &str = "oidc_nonce";
 const SESSION_OIDC_PKCE: &str = "oidc_pkce_verifier";
 
+const LOGIN_RATE_LIMIT_MAX: usize = 10;
+const LOGIN_RATE_LIMIT_WINDOW: Duration = Duration::from_secs(60);
+
+#[derive(Debug, Default)]
+struct LoginRateLimiter {
+    buckets: Mutex<HashMap<String, Vec<Instant>>>,
+}
+
+impl LoginRateLimiter {
+    fn check_and_record(&self, key: &str) -> bool {
+        let now = Instant::now();
+        let Ok(mut map) = self.buckets.lock() else {
+            return true;
+        };
+        let entry = map.entry(key.to_string()).or_default();
+        entry.retain(|ts| now.duration_since(*ts) < LOGIN_RATE_LIMIT_WINDOW);
+        if entry.len() >= LOGIN_RATE_LIMIT_MAX {
+            return false;
+        }
+        entry.push(now);
+        true
+    }
+}
+
+fn client_ip_key(headers: &HeaderMap) -> String {
+    if let Some(xff) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()) {
+        if let Some(first) = xff
+            .split(',')
+            .next()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return first.to_string();
+        }
+    }
+    if let Some(real_ip) = headers.get("x-real-ip").and_then(|v| v.to_str().ok()) {
+        let trimmed = real_ip.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
+    }
+    "unknown".to_string()
+}
+
 /// Shared application state for the Ironwall Admin Web UI.
 #[derive(Clone)]
 pub struct WebState {
@@ -36,6 +83,7 @@ pub struct WebState {
     pub rollout: RolloutService,
     pub auth_config: AuthConfig,
     pub oidc: Option<Arc<dyn OidcProvider>>,
+    login_limiter: Arc<LoginRateLimiter>,
 }
 
 impl WebState {
@@ -52,19 +100,21 @@ impl WebState {
             rollout,
             auth_config,
             oidc,
+            login_limiter: Arc::new(LoginRateLimiter::default()),
         }
     }
 }
 
 /// Builds the Axum router for the Admin Web UI and Hybrid Auth endpoints.
 pub fn build_web_router(state: WebState) -> Router {
-    let store = MemoryStore::default();
+    let store = SqliteSessionStore::new(state.repo.pool().clone());
     let session_layer = SessionManagerLayer::new(store)
         .with_http_only(true)
         .with_same_site(SameSite::Lax)
         .with_secure(state.auth_config.cookie_secure);
 
     Router::new()
+        .route("/healthz", get(healthz))
         .route("/login", get(login_page))
         .route("/auth/google/start", get(oidc_start))
         .route("/auth/google/callback", get(oidc_callback))
@@ -72,6 +122,7 @@ pub fn build_web_router(state: WebState) -> Router {
         .route("/logout", post(logout))
         .route("/", get(dashboard_page))
         .route("/servers", post(register_server))
+        .route("/servers/{id}/rotate-token", post(rotate_server_token))
         .route("/rollout/canary", post(rollout_canary))
         .route("/rollout/deploy-all", post(rollout_deploy_all))
         .route("/sets", get(sets_page))
@@ -320,7 +371,22 @@ struct PromoteForm {
 
 // ---- Auth Handlers ----
 
-async fn login_page(State(state): State<WebState>) -> Response {
+async fn healthz(State(state): State<WebState>) -> Response {
+    match state.repo.health_check().await {
+        Ok(()) => (StatusCode::OK, Json(serde_json::json!({"status": "ok"}))).into_response(),
+        Err(_) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({"status": "error"})),
+        )
+            .into_response(),
+    }
+}
+
+async fn login_page(State(state): State<WebState>, headers: HeaderMap) -> Response {
+    let ip = client_ip_key(&headers);
+    if !state.login_limiter.check_and_record(&format!("get:{ip}")) {
+        return (StatusCode::TOO_MANY_REQUESTS, "too many login requests").into_response();
+    }
     let tpl = LoginTemplate {
         google_sso_enabled: state.oidc.is_some(),
         password_auth_enabled: state.auth_config.password_auth_enabled,
@@ -461,8 +527,13 @@ async fn oidc_callback(
 async fn password_login(
     State(state): State<WebState>,
     session: Session,
+    headers: HeaderMap,
     Form(form): Form<PasswordLoginForm>,
 ) -> Response {
+    let ip = client_ip_key(&headers);
+    if !state.login_limiter.check_and_record(&format!("post:{ip}")) {
+        return (StatusCode::TOO_MANY_REQUESTS, "too many login attempts").into_response();
+    }
     if !state.auth_config.password_auth_enabled {
         return (StatusCode::FORBIDDEN, "password authentication is disabled").into_response();
     }
@@ -646,6 +717,64 @@ async fn register_server(
     let tpl = NodeRegisteredTemplate {
         server_id: created.id,
         server_name: created.name,
+        agent_token: raw_token,
+        verifying_key_hex: state.keys.verifying_key_hex(),
+    };
+    render_template(StatusCode::OK, &tpl)
+}
+
+async fn rotate_server_token(
+    State(state): State<WebState>,
+    session: Session,
+    headers: HeaderMap,
+    Path(server_id): Path<i64>,
+    Form(form): Form<CsrfOnlyForm>,
+) -> Response {
+    let admin_email = match require_admin(&session, &headers).await {
+        Ok(email) => email,
+        Err(resp) => return resp,
+    };
+    if let Err(resp) = verify_csrf(&session, form._csrf.as_deref()).await {
+        return resp;
+    }
+
+    let Some(server) = state.repo.get_server(server_id).await.ok().flatten() else {
+        return (StatusCode::NOT_FOUND, "server not found").into_response();
+    };
+
+    let token_suffix = match generate_random_hex(24) {
+        Ok(h) => h,
+        Err(_) => {
+            return (StatusCode::INTERNAL_SERVER_ERROR, "token generation failed").into_response();
+        }
+    };
+    let raw_token = format!("iw_{token_suffix}");
+    let token_hash = hash_agent_token(&raw_token);
+
+    match state
+        .repo
+        .update_server_agent_token_hash(server_id, &token_hash)
+        .await
+    {
+        Ok(true) => {}
+        Ok(false) => return (StatusCode::NOT_FOUND, "server not found").into_response(),
+        Err(_) => return (StatusCode::INTERNAL_SERVER_ERROR, "database error").into_response(),
+    }
+
+    let _ = state
+        .repo
+        .append_audit_log(NewAuditLog {
+            actor: admin_email,
+            action: "rotate_agent_token".to_string(),
+            target_type: "server".to_string(),
+            target_id: server_id.to_string(),
+            detail_json: serde_json::json!({ "name": server.name }).to_string(),
+        })
+        .await;
+
+    let tpl = NodeRegisteredTemplate {
+        server_id: server.id,
+        server_name: server.name,
         agent_token: raw_token,
         verifying_key_hex: state.keys.verifying_key_hex(),
     };

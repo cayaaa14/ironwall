@@ -37,7 +37,7 @@ fn ci_workflow_enforces_fmt_clippy_tests_and_guardrails() {
 }
 
 #[test]
-fn release_workflow_builds_musl_static_binaries_for_x86_64_and_aarch64() {
+fn release_workflow_builds_musl_static_binaries_and_publishes_github_release() {
     let release = read_repo_file(".github/workflows/release.yml");
     assert!(
         release.contains("x86_64-unknown-linux-musl"),
@@ -55,10 +55,14 @@ fn release_workflow_builds_musl_static_binaries_for_x86_64_and_aarch64() {
         release.contains("ironwall-server"),
         "release.yml must build ironwall-server"
     );
+    assert!(
+        release.contains("softprops/action-gh-release"),
+        "release.yml must publish GitHub Release on v* tags"
+    );
 }
 
 #[test]
-fn systemd_agent_unit_enforces_non_root_cap_net_admin_hardening() {
+fn systemd_agent_unit_enforces_non_root_cap_net_admin_and_var_lib_write_only() {
     let unit = read_repo_file("deploy/systemd/ironwall-agent.service");
     let required = [
         "User=ironwall",
@@ -69,7 +73,7 @@ fn systemd_agent_unit_enforces_non_root_cap_net_admin_hardening() {
         "ProtectSystem=strict",
         "ProtectHome=yes",
         "PrivateTmp=yes",
-        "ReadWritePaths=/etc/nftables.conf /var/lib/ironwall-agent",
+        "ReadWritePaths=/var/lib/ironwall-agent",
     ];
     for directive in required {
         assert!(
@@ -77,6 +81,10 @@ fn systemd_agent_unit_enforces_non_root_cap_net_admin_hardening() {
             "ironwall-agent.service missing hardening directive: {directive}"
         );
     }
+    assert!(
+        !unit.contains("ReadWritePaths=/etc/nftables.conf"),
+        "agent unit must not attempt atomic .tmp writes inside read-only /etc"
+    );
 }
 
 #[test]
@@ -127,6 +135,7 @@ fn deployment_and_guardrail_scripts_exist_pass_syntax_and_cover_e2e_checks() {
     let install = read_repo_file("deploy/scripts/install-agent.sh");
     assert!(install.contains("ironwall-agent.service"));
     assert!(install.contains("systemd-journal"));
+    assert!(install.contains(r#"include "/var/lib/ironwall-agent/nftables.conf""#));
 
     let e2e = read_repo_file("deploy/scripts/e2e-verify.sh");
     assert!(e2e.contains("nft -c -f"));
