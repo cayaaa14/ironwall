@@ -175,6 +175,21 @@ pub struct NewSecurityEvent {
     pub raw_line: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, FromRow)]
+pub struct AdminUserRecord {
+    pub id: i64,
+    pub email: String,
+    pub password_hash: String,
+    pub is_active: bool,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone)]
+pub struct NewAdminUser {
+    pub email: String,
+    pub password_hash: String,
+}
+
 fn apply_mode_str(mode: ApplyMode) -> &'static str {
     match mode {
         ApplyMode::FullReload => "full_reload",
@@ -639,6 +654,69 @@ impl Repository {
         .bind(limit)
         .fetch_all(&self.pool)
         .await?;
+        Ok(rows)
+    }
+
+    pub async fn list_all_set_entries(&self) -> Result<Vec<SetEntryRecord>, DbError> {
+        let rows =
+            sqlx::query_as::<_, SetEntryRecord>("SELECT * FROM set_entries ORDER BY id DESC")
+                .fetch_all(&self.pool)
+                .await?;
+        Ok(rows)
+    }
+
+    pub async fn list_config_revisions(
+        &self,
+        server_id: i64,
+    ) -> Result<Vec<ConfigRevisionRecord>, DbError> {
+        let rows = sqlx::query_as::<_, ConfigRevisionRecord>(
+            r#"
+            SELECT * FROM config_revisions
+            WHERE server_id = ?
+            ORDER BY revision DESC
+            "#,
+        )
+        .bind(server_id)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows)
+    }
+
+    // ---- admin_users ----
+
+    pub async fn create_admin_user(&self, input: NewAdminUser) -> Result<AdminUserRecord, DbError> {
+        let row = sqlx::query_as::<_, AdminUserRecord>(
+            r#"
+            INSERT INTO admin_users (email, password_hash)
+            VALUES (?, ?)
+            RETURNING *
+            "#,
+        )
+        .bind(input.email)
+        .bind(input.password_hash)
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(row)
+    }
+
+    pub async fn get_admin_user_by_email(
+        &self,
+        email: &str,
+    ) -> Result<Option<AdminUserRecord>, DbError> {
+        let row = sqlx::query_as::<_, AdminUserRecord>(
+            "SELECT * FROM admin_users WHERE lower(email) = lower(?) AND is_active = 1",
+        )
+        .bind(email)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row)
+    }
+
+    pub async fn list_admin_users(&self) -> Result<Vec<AdminUserRecord>, DbError> {
+        let rows =
+            sqlx::query_as::<_, AdminUserRecord>("SELECT * FROM admin_users ORDER BY email ASC")
+                .fetch_all(&self.pool)
+                .await?;
         Ok(rows)
     }
 }

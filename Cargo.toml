@@ -13,6 +13,8 @@ license = "MIT"
 repository = "https://github.com/wardix/ironwall"
 
 [workspace.dependencies]
+argon2 = "0.5"
+askama = "0.12"
 async-trait = "0.1"
 axum = "0.8"
 ed25519-dalek = { version = "2", default-features = false, features = ["std"] }
@@ -32,3 +34,4 @@ thiserror = "2"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "process"] }
 toml = "0.8"
 tower = { version = "0.5", features = ["util"] }
+tower-sessions = "0.14"
