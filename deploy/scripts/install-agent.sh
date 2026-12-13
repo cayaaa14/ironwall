@@ -36,10 +36,16 @@ if [[ -n "${CONFIG_SRC}" && -f "${CONFIG_SRC}" ]]; then
   install -o root -g ironwall -m 0640 "${CONFIG_SRC}" /etc/ironwall-agent/config.toml
 fi
 
-if [[ -f /etc/nftables.conf ]]; then
-  chown root:ironwall /etc/nftables.conf
-  chmod 0660 /etc/nftables.conf
+# Keep /etc read-only for the agent under ProtectSystem=strict by persisting
+# active rulesets under /var/lib/ironwall-agent/nftables.conf and including it from /etc/nftables.conf.
+if [[ ! -f /var/lib/ironwall-agent/nftables.conf ]]; then
+  install -o ironwall -g ironwall -m 0640 /dev/null /var/lib/ironwall-agent/nftables.conf
 fi
+cat <<'EOF' > /etc/nftables.conf
+#!/usr/sbin/nft -f
+include "/var/lib/ironwall-agent/nftables.conf"
+EOF
+chmod 0644 /etc/nftables.conf
 
 echo "[install-agent] Installing hardened systemd unit ironwall-agent.service..."
 install -m 0644 "${UNIT_SRC}" /etc/systemd/system/ironwall-agent.service

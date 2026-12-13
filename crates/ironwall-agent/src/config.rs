@@ -8,7 +8,15 @@ use serde::Deserialize;
 use crate::traits::AgentError;
 
 fn default_conf_path() -> PathBuf {
-    PathBuf::from("/etc/nftables.conf")
+    PathBuf::from("/var/lib/ironwall-agent/nftables.conf")
+}
+
+fn default_state_path() -> PathBuf {
+    PathBuf::from("/var/lib/ironwall-agent/state.json")
+}
+
+fn default_cursor_path() -> PathBuf {
+    PathBuf::from("/var/lib/ironwall-agent/journal.cursor")
 }
 
 fn default_poll_interval_secs() -> u64 {
@@ -27,6 +35,10 @@ pub struct AgentConfig {
     pub verifying_key_hex: String,
     #[serde(default = "default_conf_path")]
     pub conf_path: PathBuf,
+    #[serde(default = "default_state_path")]
+    pub state_path: PathBuf,
+    #[serde(default = "default_cursor_path")]
+    pub cursor_path: PathBuf,
     #[serde(default = "default_poll_interval_secs")]
     pub poll_interval_secs: u64,
     #[serde(default = "default_confirm_timeout_secs")]

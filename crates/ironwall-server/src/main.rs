@@ -1,6 +1,7 @@
 use std::env;
 use std::process::ExitCode;
 use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use ironwall_server::app::{build_combined_router, ServerConfig};
 use ironwall_server::auth::{create_admin_user, GoogleOidcProvider, OidcProvider};
@@ -8,6 +9,11 @@ use ironwall_server::db::Repository;
 use ironwall_server::keys::KeyManager;
 use ironwall_server::rollout::RolloutService;
 use tokio::net::TcpListener;
+use tracing::{error, info, warn};
+use tracing_subscriber::EnvFilter;
+
+const DEFAULT_RETENTION_DAYS: u32 = 30;
+const PRUNE_INTERVAL: Duration = Duration::from_secs(86_400);
 
 #[tokio::main]
 async fn main() -> ExitCode {
@@ -47,13 +53,20 @@ async fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
 
+    init_tracing();
+
     match run_daemon().await {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
-            eprintln!("ironwall-server exited with error: {err}");
+            error!(error = %err, "ironwall-server exited with error");
             ExitCode::FAILURE
         }
     }
+}
+
+fn init_tracing() {
+    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
+    let _ = tracing_subscriber::fmt().with_env_filter(filter).try_init();
 }
 
 async fn run_create_admin(db_url: &str, email: &str, password: &str) -> Result<i64, String> {
@@ -85,21 +98,55 @@ async fn run_daemon() -> Result<(), String> {
         None => None,
     };
 
+    // Background periodic pruning of old telemetry snapshots & security events
+    let prune_repo = repo.clone();
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(PRUNE_INTERVAL);
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            interval.tick().await;
+            let now = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| i64::try_from(d.as_secs()).unwrap_or(0))
+                .unwrap_or(0);
+            match prune_repo
+                .prune_telemetry_and_events(DEFAULT_RETENTION_DAYS, now)
+                .await
+            {
+                Ok((snaps, events)) if snaps > 0 || events > 0 => {
+                    info!(
+                        pruned_snapshots = snaps,
+                        pruned_events = events,
+                        retention_days = DEFAULT_RETENTION_DAYS,
+                        "pruned expired telemetry and security events"
+                    );
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    warn!(error = %err, "failed to prune telemetry and security events");
+                }
+            }
+        }
+    });
+
     let app = build_combined_router(repo, keys, rollout, config.auth, oidc);
     let listener = TcpListener::bind(config.bind_addr)
         .await
         .map_err(|e| format!("failed to bind {}: {e}", config.bind_addr))?;
 
-    println!(
-        "ironwall-server {} listening on http://{}",
-        env!("CARGO_PKG_VERSION"),
-        config.bind_addr
+    info!(
+        version = env!("CARGO_PKG_VERSION"),
+        bind_addr = %config.bind_addr,
+        "ironwall-server listening"
     );
 
     axum::serve(listener, app)
         .with_graceful_shutdown(shutdown_signal())
         .await
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+
+    info!("ironwall-server stopped cleanly");
+    Ok(())
 }
 
 async fn shutdown_signal() {

@@ -1,7 +1,7 @@
 use std::str::FromStr;
 
 use ironwall_shared::models::{ApplyMode, KernelEventKind};
-use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
+use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
 use sqlx::{FromRow, SqlitePool};
 use thiserror::Error;
 
@@ -216,7 +216,8 @@ impl Repository {
     pub async fn connect(database_url: &str) -> Result<Self, DbError> {
         let options = SqliteConnectOptions::from_str(database_url)?
             .create_if_missing(true)
-            .foreign_keys(true);
+            .foreign_keys(true)
+            .journal_mode(SqliteJournalMode::Wal);
         let pool = SqlitePoolOptions::new()
             .max_connections(5)
             .connect_with(options)
@@ -718,5 +719,48 @@ impl Repository {
                 .fetch_all(&self.pool)
                 .await?;
         Ok(rows)
+    }
+
+    /// Runs a lightweight `SELECT 1` liveness probe against SQLite.
+    pub async fn health_check(&self) -> Result<(), DbError> {
+        let _: (i64,) = sqlx::query_as("SELECT 1").fetch_one(&self.pool).await?;
+        Ok(())
+    }
+
+    /// Replaces the stored `agent_token_hash` for a server without re-registering it.
+    pub async fn update_server_agent_token_hash(
+        &self,
+        server_id: i64,
+        new_token_hash: &str,
+    ) -> Result<bool, DbError> {
+        let res = sqlx::query(
+            "UPDATE servers SET agent_token_hash = ?, updated_at = unixepoch() WHERE id = ?",
+        )
+        .bind(new_token_hash)
+        .bind(server_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(res.rows_affected() > 0)
+    }
+
+    /// Deletes `telemetry_snapshots` and `security_events` older than `retention_days`.
+    /// Returns `(pruned_snapshots, pruned_events)`.
+    pub async fn prune_telemetry_and_events(
+        &self,
+        retention_days: u32,
+        now_unix: i64,
+    ) -> Result<(u64, u64), DbError> {
+        let cutoff = now_unix.saturating_sub(i64::from(retention_days).saturating_mul(86_400));
+        let snaps = sqlx::query("DELETE FROM telemetry_snapshots WHERE reported_at < ?")
+            .bind(cutoff)
+            .execute(&self.pool)
+            .await?
+            .rows_affected();
+        let events = sqlx::query("DELETE FROM security_events WHERE observed_at < ?")
+            .bind(cutoff)
+            .execute(&self.pool)
+            .await?
+            .rows_affected();
+        Ok((snaps, events))
     }
 }
