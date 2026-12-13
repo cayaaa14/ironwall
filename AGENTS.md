@@ -47,6 +47,7 @@ Semua unit test dan integration test workspace harus bisa berjalan cepat di `car
   - Uji resolver 3 lapis (*Global → Group → Server*) secara deterministik.
   - Uji generator `minijinja` dengan *golden/snapshot tests* yang hasilnya konsisten dengan struktur [`nftables.conf`](./nftables.conf).
   - Uji endpoint Axum secara in-memory menggunakan `tower::ServiceExt` (`oneshot`) dan SQLite in-memory / temp file.
+  - Abstraksikan provider Google OIDC di balik `trait` / mock endpoint lokal agar alur SSO dapat diuji 100% offline.
 - **`ironwall-agent`**:
   - Abstraksikan seluruh batas OS & jaringan di balik `trait`, minimal:
     - `NftExecutor` (`check`, `apply`, `snapshot`, `apply_delta`, `list_set_json`) → implementasi nyata memanggil `/usr/sbin/nft` tanpa shell; implementasi test menggunakan fake/mock in-memory.
