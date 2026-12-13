@@ -1,3 +1,5 @@
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
 use ironwall_server::keys::{hash_agent_token, verify_agent_token, KeyManager};
 use tempfile::tempdir;
 

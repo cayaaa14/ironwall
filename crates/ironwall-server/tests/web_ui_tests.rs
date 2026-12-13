@@ -1,3 +1,7 @@
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+mod common;
+
 use std::sync::Arc;
 
 use axum::body::Body;
@@ -11,23 +15,6 @@ use ironwall_server::rollout::RolloutService;
 use ironwall_server::web::{build_web_router, WebState};
 use ironwall_shared::models::KernelEventKind;
 use tower::ServiceExt;
-
-fn extract_cookie(res: &axum::http::Response<Body>) -> String {
-    res.headers()
-        .get_all(header::SET_COOKIE)
-        .iter()
-        .filter_map(|v| v.to_str().ok())
-        .map(|s| s.split(';').next().unwrap_or("").to_string())
-        .collect::<Vec<_>>()
-        .join("; ")
-}
-
-fn extract_csrf_from_html(html: &str) -> String {
-    let marker = "name=\"_csrf\" value=\"";
-    let start = html.find(marker).expect("csrf hidden input missing") + marker.len();
-    let end = html[start..].find('"').unwrap() + start;
-    html[start..end].to_string()
-}
 
 async fn login_admin(app: &axum::Router) -> (String, String) {
     let login_res = app
@@ -45,7 +32,7 @@ async fn login_admin(app: &axum::Router) -> (String, String) {
         .await
         .unwrap();
     assert_eq!(login_res.status(), StatusCode::SEE_OTHER);
-    let cookie = extract_cookie(&login_res);
+    let cookie = common::extract_cookie(&login_res);
 
     let dash = app
         .clone()
@@ -68,7 +55,7 @@ async fn login_admin(app: &axum::Router) -> (String, String) {
             .to_vec(),
     )
     .unwrap();
-    let csrf = extract_csrf_from_html(&body);
+    let csrf = common::extract_csrf_from_html(&body);
     (cookie, csrf)
 }
 

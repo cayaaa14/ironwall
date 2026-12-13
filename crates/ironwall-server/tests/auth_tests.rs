@@ -1,3 +1,7 @@
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+mod common;
+
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -45,16 +49,6 @@ impl OidcProvider for MockOidcProvider {
         }
         Ok(self.claims.clone())
     }
-}
-
-fn extract_cookie(res: &axum::http::Response<Body>) -> String {
-    res.headers()
-        .get_all(header::SET_COOKIE)
-        .iter()
-        .filter_map(|v| v.to_str().ok())
-        .map(|s| s.split(';').next().unwrap_or("").to_string())
-        .collect::<Vec<_>>()
-        .join("; ")
 }
 
 async fn setup_web_state(auth_config: AuthConfig, oidc: Option<Arc<dyn OidcProvider>>) -> WebState {
@@ -124,7 +118,7 @@ async fn google_oidc_allows_verified_allowlisted_user_and_rejects_unverified_or_
         .await
         .unwrap();
     assert_eq!(start_res.status(), StatusCode::SEE_OTHER);
-    let cookie = extract_cookie(&start_res);
+    let cookie = common::extract_cookie(&start_res);
 
     // Invalid state -> 400
     let bad_state_res = app
@@ -154,7 +148,7 @@ async fn google_oidc_allows_verified_allowlisted_user_and_rejects_unverified_or_
         .unwrap();
     assert_eq!(cb_res.status(), StatusCode::SEE_OTHER);
     assert_eq!(cb_res.headers().get(header::LOCATION).unwrap(), "/");
-    let session_cookie = extract_cookie(&cb_res);
+    let session_cookie = common::extract_cookie(&cb_res);
     let active_cookie = if session_cookie.is_empty() {
         cookie
     } else {
@@ -198,7 +192,7 @@ async fn google_oidc_allows_verified_allowlisted_user_and_rejects_unverified_or_
         )
         .await
         .unwrap();
-    let c2 = extract_cookie(&s2);
+    let c2 = common::extract_cookie(&s2);
     let cb2 = app2
         .oneshot(
             Request::builder()
@@ -235,7 +229,7 @@ async fn google_oidc_allows_verified_allowlisted_user_and_rejects_unverified_or_
         )
         .await
         .unwrap();
-    let c3 = extract_cookie(&s3);
+    let c3 = common::extract_cookie(&s3);
     let cb3 = app3
         .oneshot(
             Request::builder()
@@ -272,7 +266,7 @@ async fn google_oidc_allows_verified_allowlisted_user_and_rejects_unverified_or_
         )
         .await
         .unwrap();
-    let c4 = extract_cookie(&s4);
+    let c4 = common::extract_cookie(&s4);
     let cb4 = app4
         .oneshot(
             Request::builder()
@@ -328,7 +322,7 @@ async fn argon2_password_login_audit_logs_disable_flag_and_csrf_protection() {
         .await
         .unwrap();
     assert_eq!(ok_res.status(), StatusCode::SEE_OTHER);
-    let cookie = extract_cookie(&ok_res);
+    let cookie = common::extract_cookie(&ok_res);
     assert!(!cookie.is_empty());
 
     let logs = state.repo.list_audit_logs(10).await.unwrap();

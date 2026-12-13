@@ -63,10 +63,7 @@ impl SessionStore for SqliteSessionStore {
     }
 
     async fn load(&self, session_id: &Id) -> session_store::Result<Option<Record>> {
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| i64::try_from(d.as_secs()).unwrap_or(0))
-            .unwrap_or(0);
+        let now = ironwall_shared::now_unix_secs();
 
         let row: Option<(Vec<u8>,)> =
             sqlx::query_as("SELECT data FROM web_sessions WHERE id = ? AND expiry_date > ?")

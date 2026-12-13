@@ -1,6 +1,6 @@
 use std::future::Future;
 use std::path::PathBuf;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use ironwall_shared::models::{AgentTelemetryReport, SetName};
 
@@ -110,10 +110,7 @@ where
         let kernel_events = self.logs.read_kernel_events().await.unwrap_or_default();
         let events_sent = kernel_events.len();
 
-        let reported_at = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| i64::try_from(d.as_secs()).unwrap_or(0))
-            .unwrap_or(0);
+        let reported_at = ironwall_shared::now_unix_secs();
 
         let report = AgentTelemetryReport {
             active_revision: self.engine.state().active_revision,

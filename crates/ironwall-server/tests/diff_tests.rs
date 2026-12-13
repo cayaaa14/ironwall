@@ -1,3 +1,5 @@
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
 use ironwall_server::diff::{compute_change_plan, ChangePlan, FirewallState};
 use ironwall_server::generator::ServerConfigProfile;
 use ironwall_server::resolver::{

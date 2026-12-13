@@ -1,3 +1,5 @@
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
 use ironwall_agent::logs::parse_journalctl_json_lines;
 use ironwall_agent::nft::{build_rollback_snapshot, parse_nft_set_elements};
 use ironwall_shared::models::{KernelEventKind, SetName};

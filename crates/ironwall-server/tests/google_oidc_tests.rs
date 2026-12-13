@@ -1,15 +1,14 @@
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+mod common;
+
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::extract::State;
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use base64::Engine;
 use ironwall_server::auth::{GoogleOidcConfig, GoogleOidcProvider, OidcProvider};
 use jsonwebtoken::{encode, Algorithm, EncodingKey, Header};
-use rsa::pkcs8::EncodePrivateKey;
-use rsa::traits::PublicKeyParts;
-use rsa::RsaPrivateKey;
 use serde::Serialize;
 use serde_json::json;
 use tokio::net::TcpListener;
@@ -41,13 +40,7 @@ async fn start_mock_google(
     email_verified: bool,
     hd: Option<&str>,
 ) -> String {
-    let mut rng = rand_core_compat::OsRng;
-    let priv_key = RsaPrivateKey::new(&mut rng, 2048).expect("rsa keygen");
-    let n_b64 = URL_SAFE_NO_PAD.encode(priv_key.n().to_bytes_be());
-    let e_b64 = URL_SAFE_NO_PAD.encode(priv_key.e().to_bytes_be());
-    let pem = priv_key
-        .to_pkcs8_pem(rsa::pkcs8::LineEnding::LF)
-        .expect("pkcs8 pem");
+    let (n_b64, e_b64, pem) = common::generate_rsa_jwk_and_pem();
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -124,34 +117,6 @@ async fn start_mock_google(
     });
 
     issuer
-}
-
-mod rand_core_compat {
-    use rsa::rand_core::{CryptoRng, Error, RngCore};
-
-    pub struct OsRng;
-
-    impl RngCore for OsRng {
-        fn next_u32(&mut self) -> u32 {
-            let mut b = [0u8; 4];
-            self.fill_bytes(&mut b);
-            u32::from_le_bytes(b)
-        }
-        fn next_u64(&mut self) -> u64 {
-            let mut b = [0u8; 8];
-            self.fill_bytes(&mut b);
-            u64::from_le_bytes(b)
-        }
-        fn fill_bytes(&mut self, dest: &mut [u8]) {
-            getrandom::getrandom(dest).expect("getrandom");
-        }
-        fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), Error> {
-            getrandom::getrandom(dest)
-                .map_err(|_| Error::from(core::num::NonZeroU32::new(1).unwrap()))
-        }
-    }
-
-    impl CryptoRng for OsRng {}
 }
 
 #[tokio::test]

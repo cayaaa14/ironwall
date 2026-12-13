@@ -1,77 +1,18 @@
-use std::sync::{Arc, Mutex};
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+mod common;
+
+use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
 use ed25519_dalek::SigningKey;
 use ironwall_agent::runner::{parse_cli_args, AgentRunner, DEFAULT_CONFIG_PATH};
 use ironwall_agent::sync::{AgentState, SyncEngine, SyncOutcome};
-use ironwall_agent::traits::{AgentError, ControlPlaneClient, LogCollector, NftExecutor};
+use ironwall_agent::traits::{AgentError, LogCollector};
 use ironwall_shared::crypto::{sign_bundle, UnsignedConfigBundle};
-use ironwall_shared::models::{
-    AgentConfirmRequest, AgentManifest, AgentTelemetryReport, ApplyMode, KernelEvent,
-    KernelEventKind, SetDelta, SetName, SignedConfigBundle,
-};
+use ironwall_shared::models::{ApplyMode, KernelEvent, KernelEventKind};
 use tempfile::tempdir;
-
-#[derive(Clone, Default)]
-struct MockNft;
-
-#[async_trait]
-impl NftExecutor for MockNft {
-    async fn check(&self, _conf_content: &str) -> Result<(), AgentError> {
-        Ok(())
-    }
-    async fn apply(&self, _conf_content: &str) -> Result<(), AgentError> {
-        Ok(())
-    }
-    async fn snapshot(&self) -> Result<String, AgentError> {
-        Ok("flush ruleset\ntable inet filter {}\n".to_string())
-    }
-    async fn apply_delta(&self, _deltas: &[SetDelta]) -> Result<(), AgentError> {
-        Ok(())
-    }
-    async fn list_set_json(&self, set_name: SetName) -> Result<String, AgentError> {
-        if set_name == SetName::BannedIps {
-            Ok(
-                r#"{"nftables":[{"set":{"name":"banned_ips","elem":["198.51.100.77"]}}]}"#
-                    .to_string(),
-            )
-        } else {
-            Ok(r#"{"nftables":[{"set":{"elem":[]}}]}"#.to_string())
-        }
-    }
-}
-
-#[derive(Clone)]
-struct MockClient {
-    bundle: SignedConfigBundle,
-    telemetry_reports: Arc<Mutex<Vec<AgentTelemetryReport>>>,
-}
-
-#[async_trait]
-impl ControlPlaneClient for MockClient {
-    async fn fetch_manifest(
-        &self,
-        _active_sha256: Option<&str>,
-    ) -> Result<AgentManifest, AgentError> {
-        Ok(AgentManifest {
-            revision: self.bundle.revision,
-            config_sha256: self.bundle.config_sha256.clone(),
-            apply_mode: self.bundle.apply_mode,
-            issued_at: self.bundle.issued_at,
-        })
-    }
-    async fn fetch_bundle(&self) -> Result<SignedConfigBundle, AgentError> {
-        Ok(self.bundle.clone())
-    }
-    async fn confirm(&self, _req: &AgentConfirmRequest) -> Result<(), AgentError> {
-        Ok(())
-    }
-    async fn send_telemetry(&self, report: &AgentTelemetryReport) -> Result<(), AgentError> {
-        self.telemetry_reports.lock().unwrap().push(report.clone());
-        Ok(())
-    }
-}
 
 struct MockLogs;
 
@@ -125,15 +66,17 @@ async fn agent_runner_executes_sync_and_sends_collected_telemetry() {
     )
     .unwrap();
 
-    let reports = Arc::new(Mutex::new(Vec::new()));
-    let client = MockClient {
-        bundle,
-        telemetry_reports: Arc::clone(&reports),
-    };
+    let client = common::StaticMockClient::new(bundle);
+    let reports = Arc::clone(&client.telemetry_reports);
     let dir = tempdir().unwrap();
     let conf_path = dir.path().join("nftables.conf");
+    let nft = common::OkMockNft {
+        banned_ips_json: Some(
+            r#"{"nftables":[{"set":{"name":"banned_ips","elem":["198.51.100.77"]}}]}"#.to_string(),
+        ),
+    };
     let engine = SyncEngine::new(
-        MockNft,
+        nft,
         client,
         verifying_key,
         conf_path,
