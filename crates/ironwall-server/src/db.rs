@@ -29,6 +29,10 @@ pub struct ServerRecord {
     pub enable_port_knock: bool,
     pub enable_trap_ban: bool,
     pub active_revision: i64,
+    pub desired_revision: i64,
+    pub active_sha256: Option<String>,
+    pub sync_status: String,
+    pub last_error: Option<String>,
     pub last_seen_at: Option<i64>,
     pub created_at: i64,
     pub updated_at: i64,
@@ -251,11 +255,102 @@ impl Repository {
         Ok(row)
     }
 
+    pub async fn get_server_by_token_hash(
+        &self,
+        token_hash: &str,
+    ) -> Result<Option<ServerRecord>, DbError> {
+        let row =
+            sqlx::query_as::<_, ServerRecord>("SELECT * FROM servers WHERE agent_token_hash = ?")
+                .bind(token_hash)
+                .fetch_optional(&self.pool)
+                .await?;
+        Ok(row)
+    }
+
     pub async fn list_servers(&self) -> Result<Vec<ServerRecord>, DbError> {
         let rows = sqlx::query_as::<_, ServerRecord>("SELECT * FROM servers ORDER BY name ASC")
             .fetch_all(&self.pool)
             .await?;
         Ok(rows)
+    }
+
+    pub async fn update_server_desired_revision(
+        &self,
+        server_id: i64,
+        desired_revision: u64,
+    ) -> Result<(), DbError> {
+        sqlx::query(
+            r#"
+            UPDATE servers
+            SET desired_revision = ?, sync_status = 'pending', updated_at = unixepoch()
+            WHERE id = ?
+            "#,
+        )
+        .bind(desired_revision as i64)
+        .bind(server_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn update_server_applied(
+        &self,
+        server_id: i64,
+        active_revision: u64,
+        active_sha256: &str,
+    ) -> Result<(), DbError> {
+        sqlx::query(
+            r#"
+            UPDATE servers
+            SET active_revision = ?,
+                active_sha256 = ?,
+                sync_status = 'applied',
+                last_error = NULL,
+                last_seen_at = unixepoch(),
+                updated_at = unixepoch()
+            WHERE id = ?
+            "#,
+        )
+        .bind(active_revision as i64)
+        .bind(active_sha256)
+        .bind(server_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn update_server_sync_status(
+        &self,
+        server_id: i64,
+        sync_status: &str,
+        last_error: Option<&str>,
+    ) -> Result<(), DbError> {
+        sqlx::query(
+            r#"
+            UPDATE servers
+            SET sync_status = ?,
+                last_error = ?,
+                last_seen_at = unixepoch(),
+                updated_at = unixepoch()
+            WHERE id = ?
+            "#,
+        )
+        .bind(sync_status)
+        .bind(last_error)
+        .bind(server_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn touch_server_last_seen(&self, server_id: i64) -> Result<(), DbError> {
+        sqlx::query(
+            "UPDATE servers SET last_seen_at = unixepoch(), updated_at = unixepoch() WHERE id = ?",
+        )
+        .bind(server_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
     }
 
     // ---- groups & server_groups ----
@@ -386,6 +481,21 @@ impl Repository {
         .bind(input.deltas_json)
         .bind(input.signature_hex)
         .fetch_one(&self.pool)
+        .await?;
+        Ok(row)
+    }
+
+    pub async fn get_config_revision(
+        &self,
+        server_id: i64,
+        revision: u64,
+    ) -> Result<Option<ConfigRevisionRecord>, DbError> {
+        let row = sqlx::query_as::<_, ConfigRevisionRecord>(
+            "SELECT * FROM config_revisions WHERE server_id = ? AND revision = ?",
+        )
+        .bind(server_id)
+        .bind(revision as i64)
+        .fetch_optional(&self.pool)
         .await?;
         Ok(row)
     }

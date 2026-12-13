@@ -1,0 +1,4 @@
+ALTER TABLE servers ADD COLUMN desired_revision INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE servers ADD COLUMN active_sha256 TEXT;
+ALTER TABLE servers ADD COLUMN sync_status TEXT NOT NULL DEFAULT 'pending';
+ALTER TABLE servers ADD COLUMN last_error TEXT;
