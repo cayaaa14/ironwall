@@ -1,0 +1,26 @@
+# Example Caddy reverse proxy for Ironwall Control Plane
+# Restricts admin UI and API access to the internal management/VPN subnet.
+
+ironwall.example.internal {
+    @mgmt_allowed {
+        remote_ip 127.0.0.1/8 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16
+    }
+
+    handle @mgmt_allowed {
+        reverse_proxy 127.0.0.1:8080 {
+            header_up X-Forwarded-Proto {scheme}
+            header_up X-Real-IP {remote_host}
+        }
+    }
+
+    handle {
+        respond "Forbidden" 403
+    }
+
+    header {
+        Strict-Transport-Security "max-age=31536000; includeSubDomains"
+        X-Content-Type-Options "nosniff"
+        X-Frame-Options "DENY"
+        Referrer-Policy "strict-origin-when-cross-origin"
+    }
+}

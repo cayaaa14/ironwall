@@ -1,0 +1,33 @@
+[Unit]
+Description=Ironwall Control Plane Server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=ironwall
+Group=ironwall
+Environment=IRONWALL_BIND_ADDR=127.0.0.1:8080
+Environment=IRONWALL_DATABASE_URL=sqlite:///var/lib/ironwall-server/ironwall.db
+EnvironmentFile=-/etc/ironwall-server/env
+ExecStart=/usr/local/bin/ironwall-server
+Restart=on-failure
+RestartSec=5s
+
+# Strict non-root hardening (no netfilter privileges needed on control plane)
+CapabilityBoundingSet=
+AmbientCapabilities=
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictNamespaces=yes
+LockPersonality=yes
+ReadOnlyPaths=/etc/ironwall-server
+ReadWritePaths=/var/lib/ironwall-server
+
+[Install]
+WantedBy=multi-user.target
