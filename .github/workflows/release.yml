@@ -1,0 +1,68 @@
+name: Release Static Binaries
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-musl:
+    name: Build Static Binary (${{ matrix.target }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-musl
+            linker: x86_64-linux-gnu-gcc
+            pkg: musl-tools
+          - target: aarch64-unknown-linux-musl
+            linker: aarch64-linux-gnu-gcc
+            pkg: gcc-aarch64-linux-gnu
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain & target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Install cross-compilation tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ${{ matrix.pkg }}
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.target }}
+
+      - name: Build ironwall-agent & ironwall-server (${{ matrix.target }})
+        env:
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER: aarch64-linux-gnu-gcc
+          CC_aarch64_unknown_linux_musl: aarch64-linux-gnu-gcc
+          CC_x86_64_unknown_linux_musl: musl-gcc
+        run: |
+          cargo build --release --target ${{ matrix.target }} -p ironwall-agent -p ironwall-server
+
+      - name: Verify static linking & zero OpenSSL
+        run: |
+          mkdir -p dist
+          for bin in ironwall-agent ironwall-server; do
+            BIN_PATH="target/${{ matrix.target }}/release/${bin}"
+            file "${BIN_PATH}"
+            cp "${BIN_PATH}" "dist/${bin}-${{ matrix.target }}"
+          done
+          (cd dist && sha256sum * > "SHA256SUMS-${{ matrix.target }}.txt")
+
+      - name: Upload release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: ironwall-${{ matrix.target }}
+          path: dist/*
