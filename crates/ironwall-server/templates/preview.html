@@ -1,0 +1,56 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+  <meta charset="utf-8">
+  <title>Preview &amp; Revisions — {{ server_name }}</title>
+</head>
+<body>
+  <header>
+    <h1>Preview &amp; Diff: {{ server_name }}</h1>
+    <nav><a href="/">Dashboard</a></nav>
+  </header>
+
+  <main>
+    <section>
+      <h2>Rendered nftables.conf</h2>
+      <pre><code>{{ rendered_conf }}</code></pre>
+    </section>
+
+    <section>
+      <h2>Diff vs Active Revision</h2>
+      <pre><code>{% for line in diff_lines %}{{ line }}
+{% endfor %}</code></pre>
+    </section>
+
+    <section>
+      <h2>Revision History</h2>
+      <table>
+        <thead>
+          <tr>
+            <th>Revision</th>
+            <th>Mode</th>
+            <th>SHA-256</th>
+            <th>Rollback</th>
+          </tr>
+        </thead>
+        <tbody>
+          {% for rev in revisions %}
+          <tr>
+            <td>{{ rev.revision }}</td>
+            <td>{{ rev.apply_mode }}</td>
+            <td>{{ rev.config_sha256 }}</td>
+            <td>
+              <form method="post" action="/servers/{{ server_id }}/rollback">
+                <input type="hidden" name="_csrf" value="{{ csrf_token }}">
+                <input type="hidden" name="target_revision" value="{{ rev.revision }}">
+                <button type="submit">Rollback to rev {{ rev.revision }}</button>
+              </form>
+            </td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </section>
+  </main>
+</body>
+</html>

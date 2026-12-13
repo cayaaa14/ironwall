@@ -115,6 +115,34 @@ fn parse_apply_mode(raw: &str) -> Result<ApplyMode, RolloutError> {
     }
 }
 
+/// Rendered configuration preview and line-by-line diff against the server's active revision.
+#[derive(Debug, Clone)]
+pub struct ServerConfigPreview {
+    pub rendered_conf: String,
+    pub active_conf: Option<String>,
+    pub diff_lines: Vec<String>,
+}
+
+fn compute_line_diff(old: &str, new: &str) -> Vec<String> {
+    let old_lines: Vec<&str> = old.lines().collect();
+    let new_lines: Vec<&str> = new.lines().collect();
+    let mut diff = Vec::new();
+    let max_len = old_lines.len().max(new_lines.len());
+    for i in 0..max_len {
+        match (old_lines.get(i), new_lines.get(i)) {
+            (Some(a), Some(b)) if a == b => diff.push(format!("  {b}")),
+            (Some(a), Some(b)) => {
+                diff.push(format!("- {a}"));
+                diff.push(format!("+ {b}"));
+            }
+            (Some(a), None) => diff.push(format!("- {a}")),
+            (None, Some(b)) => diff.push(format!("+ {b}")),
+            (None, None) => {}
+        }
+    }
+    diff
+}
+
 /// Orchestrates canary rollouts, Ed25519 bundle signing, agent confirmation, and drift detection.
 #[derive(Debug, Clone)]
 pub struct RolloutService {
@@ -306,5 +334,153 @@ impl RolloutService {
                 Ok(SyncStatus::Failed)
             }
         }
+    }
+
+    /// Renders the server's current effective `nftables.conf` and computes a diff
+    /// against the active revision (or latest stored full revision if none is active yet).
+    pub async fn preview_server_config(
+        &self,
+        server_id: i64,
+    ) -> Result<ServerConfigPreview, RolloutError> {
+        let server = self
+            .repo
+            .get_server(server_id)
+            .await?
+            .ok_or(RolloutError::ServerNotFound(server_id))?;
+
+        let rows = self.repo.list_set_entries_for_server(server_id).await?;
+        let scoped: Vec<ScopedSetEntry> =
+            rows.iter().map(to_scoped_entry).collect::<Result<_, _>>()?;
+        let resolved = resolve_server_sets(&scoped)?;
+
+        let profile = server_profile(&server);
+        let rendered_conf = render_nftables_conf(&profile, &resolved)?;
+
+        let active_rev = if server.active_revision > 0 {
+            self.repo
+                .get_config_revision(
+                    server_id,
+                    u64::try_from(server.active_revision).unwrap_or(0),
+                )
+                .await?
+        } else {
+            self.repo.latest_config_revision(server_id).await?
+        };
+        let active_conf = active_rev.and_then(|r| r.nftables_conf);
+        let diff_lines = match active_conf.as_deref() {
+            Some(old) => compute_line_diff(old, &rendered_conf),
+            None => rendered_conf.lines().map(|l| format!("+ {l}")).collect(),
+        };
+
+        Ok(ServerConfigPreview {
+            rendered_conf,
+            active_conf,
+            diff_lines,
+        })
+    }
+
+    /// Stages a new monotonic `SetDelta` revision for `server_id` (e.g. runtime unban/revoke).
+    pub async fn stage_set_delta(
+        &self,
+        server_id: i64,
+        deltas: Vec<SetDelta>,
+        issued_at: i64,
+    ) -> Result<ConfigRevisionRecord, RolloutError> {
+        let server = self
+            .repo
+            .get_server(server_id)
+            .await?
+            .ok_or(RolloutError::ServerNotFound(server_id))?;
+
+        let next_revision = u64::try_from(server.desired_revision.max(0))
+            .unwrap_or(0)
+            .saturating_add(1);
+
+        let unsigned = UnsignedConfigBundle {
+            revision: next_revision,
+            apply_mode: ApplyMode::SetDelta,
+            nftables_conf: None,
+            deltas,
+            issued_at,
+        };
+
+        let signed = sign_bundle(unsigned, self.keys.signing_key())?;
+        let deltas_json = serde_json::to_string(&signed.deltas)?;
+
+        let record = self
+            .repo
+            .create_config_revision(NewConfigRevision {
+                server_id,
+                revision: signed.revision,
+                apply_mode: signed.apply_mode,
+                config_sha256: signed.config_sha256,
+                nftables_conf: signed.nftables_conf,
+                deltas_json,
+                signature_hex: signed.signature_hex,
+            })
+            .await?;
+
+        self.repo
+            .update_server_desired_revision(server_id, next_revision)
+            .await?;
+
+        Ok(record)
+    }
+
+    /// Rolls a server back to the configuration content of `target_revision` by creating
+    /// a new monotonically increasing signed revision.
+    pub async fn rollback_to_revision(
+        &self,
+        server_id: i64,
+        target_revision: u64,
+        issued_at: i64,
+    ) -> Result<ConfigRevisionRecord, RolloutError> {
+        let server = self
+            .repo
+            .get_server(server_id)
+            .await?
+            .ok_or(RolloutError::ServerNotFound(server_id))?;
+
+        let target = self
+            .repo
+            .get_config_revision(server_id, target_revision)
+            .await?
+            .ok_or(RolloutError::RevisionNotFound(server_id))?;
+
+        let next_revision = u64::try_from(server.desired_revision.max(0))
+            .unwrap_or(0)
+            .saturating_add(1);
+
+        let deltas: Vec<SetDelta> = serde_json::from_str(&target.deltas_json)?;
+        let apply_mode = parse_apply_mode(&target.apply_mode)?;
+        let unsigned = UnsignedConfigBundle {
+            revision: next_revision,
+            apply_mode,
+            nftables_conf: target.nftables_conf,
+            deltas,
+            issued_at,
+        };
+
+        let signed = sign_bundle(unsigned, self.keys.signing_key())?;
+        let deltas_json = serde_json::to_string(&signed.deltas)?;
+
+        let record = self
+            .repo
+            .create_config_revision(NewConfigRevision {
+                server_id,
+                revision: signed.revision,
+                apply_mode: signed.apply_mode,
+                config_sha256: signed.config_sha256,
+                nftables_conf: signed.nftables_conf,
+                deltas_json,
+                signature_hex: signed.signature_hex,
+            })
+            .await?;
+
+        self.repo
+            .update_server_desired_revision(server_id, next_revision)
+            .await?;
+
+        Ok(record)
     }
 }

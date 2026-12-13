@@ -1,0 +1,19 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+  <meta charset="utf-8">
+  <title>Node Registered — Ironwall</title>
+</head>
+<body>
+  <main>
+    <h1>Server Registered: {{ server_name }}</h1>
+    <p>Simpan token berikut sekarang; token tidak akan ditampilkan lagi.</p>
+    <pre><code>server_id = {{ server_id }}
+control_plane_url = "https://ironwall.example.internal"
+agent_token = "{{ agent_token }}"
+verifying_key_hex = "{{ verifying_key_hex }}"
+poll_interval_secs = 30</code></pre>
+    <a href="/">Kembali ke Dashboard</a>
+  </main>
+</body>
+</html>

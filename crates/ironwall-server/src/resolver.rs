@@ -55,6 +55,11 @@ pub enum LogicalSet {
 }
 
 impl LogicalSet {
+    /// Validates and canonicalizes a raw entry value, returning its target IPv4/IPv6/port `SetName`.
+    pub fn validate_entry_value(&self, raw: &str) -> Result<(SetName, String), ValidationError> {
+        self.resolve_target_and_value(raw)
+    }
+
     fn resolve_target_and_value(&self, raw: &str) -> Result<(SetName, String), ValidationError> {
         match self {
             Self::Staff => {
