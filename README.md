@@ -9,7 +9,7 @@ Manajer firewall `nftables` multi-server berbasis Rust (Control Plane + Pull Age
 - `crates/ironwall-shared` — Domain models, validasi anti-injeksi IP/CIDR/port, dan penandatanganan/verifikasi Ed25519 + SHA-256.
 - `crates/ironwall-server` — Control Plane (SQLite + SQLx, 3-layer set inheritance resolver, MiniJinja `nftables.conf` generator, Agent API `/api/v1/agent/*`, Admin JSON API `/api/v1/admin/*`, Hybrid Admin Auth Google OIDC + Argon2id, dan fallback Askama Web UI).
 - `crates/ironwall-agent` — Pull Agent (Ed25519 signature verification, anti-downgrade, `nft -c -f` validation, atomic apply, dead-man's switch rollback, dan telemetri `journalctl` / `nft -j`).
-- `frontend/` — Decoupled static React + Vite + TypeScript + Tailwind CSS Admin UI yang disajikan same-origin oleh Caddy/Nginx (`/var/www/ironwall-ui`) tanpa CORS.
+- `frontend/` — Decoupled static React + Vite + TypeScript + Tailwind CSS Admin UI (dibangun dengan Bun) yang disajikan same-origin oleh Caddy/Nginx (`/var/www/ironwall-ui`) tanpa CORS.
 - `deploy/` — Unit systemd hardened (`ironwall-agent.service`, `ironwall-server.service`), contoh reverse proxy HTTPS (`Caddyfile`, `nginx-ironwall.conf`), script onboarding (`install-agent.sh`), dan harness uji netfilter (`e2e-verify.sh`).
 - `nftables.conf` — Baseline template utama ruleset `nftables` (`table inet filter`).
 - `AGENTS.md` — Pedoman pengembangan & protokol wajib TDD (Red → Green → Refactor).
@@ -47,13 +47,13 @@ sudo systemctl enable --now ironwall-server.service
 
 ### 3. Build & Deploy Static Frontend (`frontend/`)
 
-Frontend Admin UI dikompilasi menjadi berkas statis murni ke `frontend/dist/` dan disajikan oleh Caddy/Nginx pada origin yang sama dengan `ironwall-server` (cookie session `HttpOnly` + `SameSite=Lax` + Google OIDC bekerja langsung tanpa CORS):
+Frontend Admin UI dikompilasi menjadi berkas statis murni ke `frontend/dist/` menggunakan **Bun** dan disajikan oleh Caddy/Nginx pada origin yang sama dengan `ironwall-server` (cookie session `HttpOnly` + `SameSite=Lax` + Google OIDC bekerja langsung tanpa CORS):
 
 ```bash
-# Build dari source
+# Build dari source menggunakan Bun
 cd frontend
-npm ci
-npm run build
+bun install --frozen-lockfile
+bun run build
 
 # Deploy ke direktori static web server
 sudo mkdir -p /var/www/ironwall-ui
@@ -68,7 +68,7 @@ sudo mkdir -p /var/www/ironwall-ui
 sudo tar -xzf ironwall-ui.tar.gz -C /var/www/ironwall-ui
 ```
 
-Untuk pengembangan lokal, jalankan `ironwall-server` di `127.0.0.1:8080` dan `npm run dev` di `frontend/` (`vite.config.ts` otomatis mem-proxy `/api`, `/auth`, dan `/healthz`).
+Untuk pengembangan lokal, jalankan `ironwall-server` di `127.0.0.1:8080` dan `bun run dev` di `frontend/` (`vite.config.ts` otomatis mem-proxy `/api`, `/auth`, dan `/healthz`).
 
 ### 4. Reverse Proxy HTTPS & Pembatasan Jaringan Manajemen
 
@@ -113,9 +113,10 @@ cargo clippy --all-targets -- -D warnings
 cargo test --workspace
 bash scripts/ci-guardrails.sh
 
-# Frontend React
+# Frontend React (Bun)
 cd frontend
-npm run typecheck
-npm test
-npm run build
+bun install --frozen-lockfile
+bun run typecheck
+bun run test
+bun run build
 ```
