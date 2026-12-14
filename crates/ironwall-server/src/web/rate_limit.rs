@@ -28,7 +28,7 @@ impl LoginRateLimiter {
     }
 }
 
-pub(super) fn client_ip_key(headers: &HeaderMap) -> String {
+pub(crate) fn client_ip_key(headers: &HeaderMap) -> String {
     if let Some(xff) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()) {
         if let Some(first) = xff
             .split(',')

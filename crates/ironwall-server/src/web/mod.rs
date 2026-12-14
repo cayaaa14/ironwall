@@ -1,10 +1,10 @@
-mod auth;
+pub(crate) mod auth;
 mod error;
-mod rate_limit;
+pub(crate) mod rate_limit;
 mod runtime;
 mod servers;
 mod sets;
-mod templates;
+pub(crate) mod templates;
 
 use std::sync::Arc;
 
@@ -23,7 +23,7 @@ pub use error::WebError;
 
 use rate_limit::LoginRateLimiter;
 
-/// Shared application state for the Ironwall Admin Web UI.
+/// Shared application state for the Ironwall Admin Web UI and Admin JSON API.
 #[derive(Clone)]
 pub struct WebState {
     pub repo: Repository,
@@ -51,9 +51,13 @@ impl WebState {
             login_limiter: Arc::new(LoginRateLimiter::default()),
         }
     }
+
+    pub(crate) fn check_login_rate_limit(&self, key: &str) -> bool {
+        self.login_limiter.check_and_record(key)
+    }
 }
 
-/// Builds the Axum router for the Admin Web UI and Hybrid Auth endpoints.
+/// Builds the Axum router for the Admin Web UI, Hybrid Auth endpoints, and Admin JSON API (`/api/v1/admin/*`).
 pub fn build_web_router(state: WebState) -> Router {
     let store = SqliteSessionStore::new(state.repo.pool().clone());
     let session_layer = SessionManagerLayer::new(store)
@@ -87,6 +91,7 @@ pub fn build_web_router(state: WebState) -> Router {
             "/servers/{id}/runtime/promote",
             post(runtime::runtime_promote),
         )
+        .merge(crate::admin_api::routes())
         .with_state(state)
         .layer(session_layer)
 }

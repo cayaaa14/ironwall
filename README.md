@@ -7,8 +7,9 @@ Manajer firewall `nftables` multi-server berbasis Rust (Control Plane + Pull Age
 ## Arsitektur & Isi Direktori
 
 - `crates/ironwall-shared` — Domain models, validasi anti-injeksi IP/CIDR/port, dan penandatanganan/verifikasi Ed25519 + SHA-256.
-- `crates/ironwall-server` — Control Plane (SQLite + SQLx, 3-layer set inheritance resolver, MiniJinja `nftables.conf` generator, Agent API, Web UI Axum + Askama, Hybrid Admin Auth Google OIDC + Argon2id).
+- `crates/ironwall-server` — Control Plane (SQLite + SQLx, 3-layer set inheritance resolver, MiniJinja `nftables.conf` generator, Agent API `/api/v1/agent/*`, Admin JSON API `/api/v1/admin/*`, Hybrid Admin Auth Google OIDC + Argon2id, dan fallback Askama Web UI).
 - `crates/ironwall-agent` — Pull Agent (Ed25519 signature verification, anti-downgrade, `nft -c -f` validation, atomic apply, dead-man's switch rollback, dan telemetri `journalctl` / `nft -j`).
+- `frontend/` — Decoupled static React + Vite + TypeScript + Tailwind CSS Admin UI yang disajikan same-origin oleh Caddy/Nginx (`/var/www/ironwall-ui`) tanpa CORS.
 - `deploy/` — Unit systemd hardened (`ironwall-agent.service`, `ironwall-server.service`), contoh reverse proxy HTTPS (`Caddyfile`, `nginx-ironwall.conf`), script onboarding (`install-agent.sh`), dan harness uji netfilter (`e2e-verify.sh`).
 - `nftables.conf` — Baseline template utama ruleset `nftables` (`table inet filter`).
 - `AGENTS.md` — Pedoman pengembangan & protokol wajib TDD (Red → Green → Refactor).
@@ -44,16 +45,41 @@ sudo systemctl daemon-reload
 sudo systemctl enable --now ironwall-server.service
 ```
 
-### 3. Reverse Proxy HTTPS & Pembatasan Jaringan Manajemen
+### 3. Build & Deploy Static Frontend (`frontend/`)
 
-`ironwall-server` sengaja hanya listen pada `127.0.0.1:8080`. Gunakan salah satu contoh konfigurasi reverse proxy TLS dengan pembatasan subnet manajemen/VPN:
+Frontend Admin UI dikompilasi menjadi berkas statis murni ke `frontend/dist/` dan disajikan oleh Caddy/Nginx pada origin yang sama dengan `ironwall-server` (cookie session `HttpOnly` + `SameSite=Lax` + Google OIDC bekerja langsung tanpa CORS):
+
+```bash
+# Build dari source
+cd frontend
+npm ci
+npm run build
+
+# Deploy ke direktori static web server
+sudo mkdir -p /var/www/ironwall-ui
+sudo rm -rf /var/www/ironwall-ui/*
+sudo cp -r dist/* /var/www/ironwall-ui/
+```
+
+Alternatifnya, ekstrak arsip rilis `ironwall-ui.tar.gz` dari GitHub Releases langsung ke `/var/www/ironwall-ui`:
+
+```bash
+sudo mkdir -p /var/www/ironwall-ui
+sudo tar -xzf ironwall-ui.tar.gz -C /var/www/ironwall-ui
+```
+
+Untuk pengembangan lokal, jalankan `ironwall-server` di `127.0.0.1:8080` dan `npm run dev` di `frontend/` (`vite.config.ts` otomatis mem-proxy `/api`, `/auth`, dan `/healthz`).
+
+### 4. Reverse Proxy HTTPS & Pembatasan Jaringan Manajemen
+
+`ironwall-server` sengaja hanya listen pada `127.0.0.1:8080`. Gunakan salah satu contoh konfigurasi reverse proxy TLS berikut yang menyajikan `/var/www/ironwall-ui` (dengan SPA fallback `index.html`), meneruskan `/api/*`, `/auth/*`, dan `/healthz` ke `127.0.0.1:8080`, serta membatasi akses hanya untuk subnet manajemen/VPN:
 - **Caddy**: `deploy/proxy/Caddyfile`
 - **Nginx**: `deploy/proxy/nginx-ironwall.conf`
 
 ## Registrasi Node & Instalasi Pull Agent (`ironwall-agent`)
 
-1. Login ke Web UI Control Plane, buka **Dashboard → Register New Server**, masukkan `name` dan `hostname`.
-2. Salin snippet `config.toml` yang ditampilkan satu kali (berisi `agent_token` dan `verifying_key_hex`) ke file konfigurasi target server.
+1. Login ke Web UI Control Plane, buka **Fleet → Register Server**, masukkan `name` dan `hostname`.
+2. Klik **Copy config.toml** (berisi `agent_token` satu kali pakai dan `verifying_key_hex`) dan simpan ke file konfigurasi target server.
 3. Jalankan script onboarding di target server Linux:
 
 ```bash
@@ -81,8 +107,15 @@ sudo ./deploy/scripts/e2e-verify.sh /etc/nftables.conf
 ## Pengembangan & Pengujian (Rootless & Offline)
 
 ```bash
+# Backend Rust
 cargo fmt --check
 cargo clippy --all-targets -- -D warnings
 cargo test --workspace
 bash scripts/ci-guardrails.sh
+
+# Frontend React
+cd frontend
+npm run typecheck
+npm test
+npm run build
 ```
