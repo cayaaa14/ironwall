@@ -1,5 +1,7 @@
 # Example Caddy reverse proxy for Ironwall Control Plane
-# Restricts admin UI and API access to the internal management/VPN subnet.
+# Serves decoupled static React UI from /var/www/ironwall-ui (same-origin)
+# and proxies /api/*, /auth/*, and /healthz to ironwall-server on 127.0.0.1:8080.
+# Restricts access to the internal management/VPN subnet.
 
 ironwall.example.internal {
     @mgmt_allowed {
@@ -7,9 +9,18 @@ ironwall.example.internal {
     }
 
     handle @mgmt_allowed {
-        reverse_proxy 127.0.0.1:8080 {
-            header_up X-Forwarded-Proto {scheme}
-            header_up X-Real-IP {remote_host}
+        @backend path /api/* /auth/* /healthz
+        handle @backend {
+            reverse_proxy 127.0.0.1:8080 {
+                header_up X-Forwarded-Proto {scheme}
+                header_up X-Real-IP {remote_host}
+            }
+        }
+
+        handle {
+            root * /var/www/ironwall-ui
+            try_files {path} /index.html
+            file_server
         }
     }
 
