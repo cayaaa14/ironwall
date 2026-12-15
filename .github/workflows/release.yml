@@ -43,22 +43,20 @@ jobs:
         with:
           key: release-${{ matrix.target }}
 
-      - name: Build ironwall-agent & ironwall-server (${{ matrix.target }})
+      - name: Build ironwall-server (${{ matrix.target }})
         env:
           CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER: aarch64-linux-gnu-gcc
           CC_aarch64_unknown_linux_musl: aarch64-linux-gnu-gcc
           CC_x86_64_unknown_linux_musl: musl-gcc
         run: |
-          cargo build --release --target ${{ matrix.target }} -p ironwall-agent -p ironwall-server
+          cargo build --release --target ${{ matrix.target }} -p ironwall-server
 
       - name: Verify static linking & zero OpenSSL
         run: |
           mkdir -p dist
-          for bin in ironwall-agent ironwall-server; do
-            BIN_PATH="target/${{ matrix.target }}/release/${bin}"
-            file "${BIN_PATH}"
-            cp "${BIN_PATH}" "dist/${bin}-${{ matrix.target }}"
-          done
+          BIN_PATH="target/${{ matrix.target }}/release/ironwall-server"
+          file "${BIN_PATH}"
+          cp "${BIN_PATH}" "dist/ironwall-server-${{ matrix.target }}"
           (cd dist && sha256sum * > "SHA256SUMS-${{ matrix.target }}.txt")
 
       - name: Upload release artifacts
@@ -113,7 +111,7 @@ jobs:
         run: |
           cat release-assets/SHA256SUMS-*.txt > release-assets/SHA256SUMS.txt
 
-      - name: Publish GitHub Release with static binaries, UI bundle & SHA256SUMS
+      - name: Publish GitHub Release with static binary, UI bundle & SHA256SUMS
         uses: softprops/action-gh-release@v2
         with:
           generate_release_notes: true

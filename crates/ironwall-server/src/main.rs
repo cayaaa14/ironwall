@@ -6,13 +6,11 @@ use std::time::Duration;
 use ironwall_server::app::{build_combined_router, ServerConfig};
 use ironwall_server::auth::{create_admin_user, GoogleOidcProvider, OidcProvider};
 use ironwall_server::db::Repository;
-use ironwall_server::keys::KeyManager;
 use ironwall_server::rollout::RolloutService;
 use tokio::net::TcpListener;
 use tracing::{error, info, warn};
 use tracing_subscriber::EnvFilter;
 
-const DEFAULT_RETENTION_DAYS: u32 = 30;
 const PRUNE_INTERVAL: Duration = Duration::from_secs(86_400);
 
 #[tokio::main]
@@ -87,8 +85,7 @@ async fn run_daemon() -> Result<(), String> {
         .map_err(|e| e.to_string())?;
     repo.run_migrations().await.map_err(|e| e.to_string())?;
 
-    let keys = Arc::new(KeyManager::load_or_generate(&config.key_path).map_err(|e| e.to_string())?);
-    let rollout = RolloutService::new(repo.clone(), Arc::clone(&keys));
+    let rollout = RolloutService::new(repo.clone());
 
     let oidc: Option<Arc<dyn OidcProvider>> = match config.google_oidc {
         Some(oidc_cfg) => {
@@ -98,7 +95,7 @@ async fn run_daemon() -> Result<(), String> {
         None => None,
     };
 
-    // Background periodic pruning of old telemetry, security events, and expired web sessions
+    // Background periodic pruning of expired web sessions
     let prune_repo = repo.clone();
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(PRUNE_INTERVAL);
@@ -106,23 +103,6 @@ async fn run_daemon() -> Result<(), String> {
         loop {
             interval.tick().await;
             let now = ironwall_shared::now_unix_secs();
-            match prune_repo
-                .prune_telemetry_and_events(DEFAULT_RETENTION_DAYS, now)
-                .await
-            {
-                Ok((snaps, events)) if snaps > 0 || events > 0 => {
-                    info!(
-                        pruned_snapshots = snaps,
-                        pruned_events = events,
-                        retention_days = DEFAULT_RETENTION_DAYS,
-                        "pruned expired telemetry and security events"
-                    );
-                }
-                Ok(_) => {}
-                Err(err) => {
-                    warn!(error = %err, "failed to prune telemetry and security events");
-                }
-            }
             match prune_repo.prune_expired_sessions(now).await {
                 Ok(pruned_sessions) if pruned_sessions > 0 => {
                     info!(pruned_sessions, "pruned expired web sessions");
@@ -135,7 +115,7 @@ async fn run_daemon() -> Result<(), String> {
         }
     });
 
-    let app = build_combined_router(repo, keys, rollout, config.auth, oidc);
+    let app = build_combined_router(repo, rollout, config.auth, oidc);
     let listener = TcpListener::bind(config.bind_addr)
         .await
         .map_err(|e| format!("failed to bind {}: {e}", config.bind_addr))?;

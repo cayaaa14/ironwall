@@ -5,9 +5,8 @@ import {
   Copy,
   Check,
   KeyRound,
-  Rocket,
+  Upload,
   Eye,
-  Activity,
   Send,
 } from "lucide-react";
 import { api } from "../api";
@@ -17,23 +16,23 @@ import type { ServerCredentials, ServerItem } from "../types";
 interface DashboardPageProps {
   servers: ServerItem[];
   onRefresh: () => Promise<void>;
-  onNavigate: (tab: "preview" | "runtime", serverId: number) => void;
+  onNavigate: (tab: "preview", serverId: number) => void;
   notify: (kind: "success" | "error", text: string) => void;
 }
 
-function statusBadgeClass(syncStatus: string): string {
-  switch (syncStatus) {
-    case "applied":
-      return "bg-emerald-500/15 text-emerald-300 border-emerald-500/30";
-    case "drift":
-    case "rolled_back":
-      return "bg-amber-500/15 text-amber-300 border-amber-500/30";
-    case "failed":
-    case "unreachable":
-      return "bg-rose-500/15 text-rose-300 border-rose-500/30";
-    default:
-      return "bg-sky-500/15 text-sky-300 border-sky-500/30";
+function statusBadgeClass(desiredRevision: number, syncStatus: string): string {
+  if (desiredRevision === 0) {
+    return "bg-slate-700/40 text-slate-300 border-slate-600/50";
   }
+  if (syncStatus === "rolled_back") {
+    return "bg-amber-500/15 text-amber-300 border-amber-500/30";
+  }
+  return "bg-emerald-500/15 text-emerald-300 border-emerald-500/30";
+}
+
+function formatLastPulled(ts: number | null): string {
+  if (!ts) return "Never";
+  return new Date(ts * 1000).toLocaleString();
 }
 
 export function DashboardPage({
@@ -47,7 +46,8 @@ export function DashboardPage({
   const [hostname, setHostname] = useState("");
   const [submitting, setSubmitting] = useState(false);
   const [credentials, setCredentials] = useState<ServerCredentials | null>(null);
-  const [copied, setCopied] = useState(false);
+  const [copiedToken, setCopiedToken] = useState(false);
+  const [copiedCmd, setCopiedCmd] = useState(false);
 
   const [confirmAction, setConfirmAction] = useState<{
     title: string;
@@ -58,13 +58,9 @@ export function DashboardPage({
   } | null>(null);
   const [confirmBusy, setConfirmBusy] = useState(false);
 
-  const syncedCount = servers.filter((s) => s.sync_status === "applied").length;
-  const driftCount = servers.filter(
-    (s) => s.sync_status === "drift" || s.sync_status === "rolled_back"
-  ).length;
-  const offlineCount = servers.filter(
-    (s) => s.sync_status === "failed" || s.sync_status === "unreachable"
-  ).length;
+  const publishedCount = servers.filter((s) => s.desired_revision > 0).length;
+  const draftCount = servers.filter((s) => s.desired_revision === 0).length;
+  const pulledCount = servers.filter((s) => s.last_seen_at !== null).length;
 
   async function handleRegister(e: FormEvent) {
     e.preventDefault();
@@ -75,7 +71,7 @@ export function DashboardPage({
       setShowRegister(false);
       setName("");
       setHostname("");
-      notify("success", `Registered server "${creds.server_name}". Copy the one-time token now.`);
+      notify("success", `Registered server "${creds.server_name}". Copy the one-time pull token now.`);
       await onRefresh();
     } catch (err) {
       notify("error", err instanceof Error ? err.message : "Failed to register server");
@@ -84,12 +80,18 @@ export function DashboardPage({
     }
   }
 
-  async function copyConfig(text: string) {
+  async function copyText(text: string, kind: "token" | "cmd") {
     try {
       await navigator.clipboard.writeText(text);
-      setCopied(true);
-      setTimeout(() => setCopied(false), 2000);
-      notify("success", "Copied agent config.toml to clipboard.");
+      if (kind === "token") {
+        setCopiedToken(true);
+        setTimeout(() => setCopiedToken(false), 2000);
+        notify("success", "Copied server pull token to clipboard.");
+      } else {
+        setCopiedCmd(true);
+        setTimeout(() => setCopiedCmd(false), 2000);
+        notify("success", "Copied curl + nft validation command to clipboard.");
+      }
     } catch {
       notify("error", "Clipboard access unavailable; copy manually from the box.");
     }
@@ -114,7 +116,7 @@ export function DashboardPage({
         <div>
           <h2 className="text-2xl font-bold text-white">Fleet Inventory</h2>
           <p className="text-sm text-slate-400">
-            Monitor nftables revision status, register nodes, and stage signed rollouts.
+            Register Linux servers, publish versioned nftables.conf revisions, and pull via curl or direct download.
           </p>
         </div>
         <div className="flex items-center gap-2.5">
@@ -123,20 +125,20 @@ export function DashboardPage({
               type="button"
               onClick={() =>
                 setConfirmAction({
-                  title: "Deploy to Entire Fleet?",
-                  description: `This will compile, sign, and stage a new revision for all ${servers.length} server(s). Agents will pull and verify automatically.`,
-                  confirmLabel: "Deploy All",
+                  title: "Publish Revisions for Entire Fleet?",
+                  description: `This will render and freeze a new nftables.conf revision with SHA-256 checksum for all ${servers.length} server(s).`,
+                  confirmLabel: "Publish All",
                   run: async () => {
-                    const res = await api.rolloutDeployAll();
-                    notify("success", `Staged rollout for ${res.server_count} server(s).`);
+                    const res = await api.publishAll();
+                    notify("success", `Published new revision for ${res.server_count} server(s).`);
                     await onRefresh();
                   },
                 })
               }
               className="inline-flex items-center gap-2 rounded-lg border border-indigo-500/40 bg-indigo-600/20 px-3.5 py-2 text-sm font-medium text-indigo-200 hover:bg-indigo-600/30"
             >
-              <Rocket className="h-4 w-4" />
-              Deploy All
+              <Upload className="h-4 w-4" />
+              Publish All
             </button>
           )}
           <button
@@ -157,16 +159,16 @@ export function DashboardPage({
           <div className="mt-1 text-2xl font-bold text-white">{servers.length}</div>
         </div>
         <div className="rounded-xl border border-slate-800 bg-slate-900/70 p-4">
-          <div className="text-xs font-medium text-emerald-400">In Sync</div>
-          <div className="mt-1 text-2xl font-bold text-emerald-300">{syncedCount}</div>
+          <div className="text-xs font-medium text-emerald-400">Published</div>
+          <div className="mt-1 text-2xl font-bold text-emerald-300">{publishedCount}</div>
         </div>
         <div className="rounded-xl border border-slate-800 bg-slate-900/70 p-4">
-          <div className="text-xs font-medium text-amber-400">Drift / Rolled Back</div>
-          <div className="mt-1 text-2xl font-bold text-amber-300">{driftCount}</div>
+          <div className="text-xs font-medium text-slate-400">Draft (Unpublished)</div>
+          <div className="mt-1 text-2xl font-bold text-slate-200">{draftCount}</div>
         </div>
         <div className="rounded-xl border border-slate-800 bg-slate-900/70 p-4">
-          <div className="text-xs font-medium text-rose-400">Failed / Unreachable</div>
-          <div className="mt-1 text-2xl font-bold text-rose-300">{offlineCount}</div>
+          <div className="text-xs font-medium text-sky-400">Pulled via API</div>
+          <div className="mt-1 text-2xl font-bold text-sky-300">{pulledCount}</div>
         </div>
       </div>
 
@@ -176,9 +178,8 @@ export function DashboardPage({
           <Server className="mx-auto h-10 w-10 text-slate-500" />
           <h3 className="mt-3 text-lg font-semibold text-white">No servers registered yet</h3>
           <p className="mx-auto mt-1.5 max-w-lg text-sm text-slate-400">
-            Start by registering your first Linux node to generate a one-time agent bearer token
-            and Ed25519 verifying key, then paste the generated{" "}
-            <code className="text-indigo-300">config.toml</code> onto the node.
+            Register your first Linux server to generate a one-time Bearer pull token and ready-to-run{" "}
+            <code className="text-indigo-300">curl + nft -c -f</code> snippet — no daemon required on managed nodes.
           </p>
           <button
             type="button"
@@ -196,7 +197,8 @@ export function DashboardPage({
               <tr>
                 <th className="px-4 py-3">Node</th>
                 <th className="px-4 py-3">Status</th>
-                <th className="px-4 py-3">Revisions (Active / Desired)</th>
+                <th className="px-4 py-3">Latest Revision</th>
+                <th className="px-4 py-3">Last Pulled</th>
                 <th className="px-4 py-3 text-right">Actions</th>
               </tr>
             </thead>
@@ -210,6 +212,7 @@ export function DashboardPage({
                   <td className="px-4 py-3">
                     <span
                       className={`inline-flex items-center rounded-full border px-2.5 py-0.5 text-xs font-medium ${statusBadgeClass(
+                        srv.desired_revision,
                         srv.sync_status
                       )}`}
                     >
@@ -217,7 +220,10 @@ export function DashboardPage({
                     </span>
                   </td>
                   <td className="px-4 py-3 font-mono text-xs text-slate-300">
-                    rev {srv.active_revision} / rev {srv.desired_revision}
+                    {srv.desired_revision > 0 ? `rev ${srv.desired_revision}` : "—"}
+                  </td>
+                  <td className="px-4 py-3 text-xs text-slate-400">
+                    {formatLastPulled(srv.last_seen_at)}
                   </td>
                   <td className="px-4 py-3">
                     <div className="flex items-center justify-end gap-1.5">
@@ -227,26 +233,21 @@ export function DashboardPage({
                         className="inline-flex items-center gap-1 rounded-md border border-slate-700 bg-slate-800 px-2.5 py-1.5 text-xs text-slate-200 hover:bg-slate-700"
                       >
                         <Eye className="h-3.5 w-3.5" />
-                        Preview
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => onNavigate("runtime", srv.id)}
-                        className="inline-flex items-center gap-1 rounded-md border border-slate-700 bg-slate-800 px-2.5 py-1.5 text-xs text-slate-200 hover:bg-slate-700"
-                      >
-                        <Activity className="h-3.5 w-3.5" />
-                        Runtime
+                        Preview & Download
                       </button>
                       <button
                         type="button"
                         onClick={() =>
                           setConfirmAction({
-                            title: `Canary Rollout to ${srv.name}?`,
-                            description: `Stage a new signed nftables revision exclusively for "${srv.name}" (${srv.hostname}).`,
-                            confirmLabel: "Stage Canary",
+                            title: `Publish Revision for ${srv.name}?`,
+                            description: `Render and freeze a new nftables.conf revision for "${srv.name}" (${srv.hostname}) ready for curl pull or download.`,
+                            confirmLabel: "Publish Revision",
                             run: async () => {
-                              await api.rolloutCanary(srv.id);
-                              notify("success", `Staged canary rollout for ${srv.name}.`);
+                              const res = await api.publishServer(srv.id);
+                              notify(
+                                "success",
+                                `Published rev ${res.revision} for ${srv.name}.`
+                              );
                               await onRefresh();
                             },
                           })
@@ -254,21 +255,21 @@ export function DashboardPage({
                         className="inline-flex items-center gap-1 rounded-md border border-indigo-500/40 bg-indigo-600/20 px-2.5 py-1.5 text-xs text-indigo-200 hover:bg-indigo-600/30"
                       >
                         <Send className="h-3.5 w-3.5" />
-                        Canary
+                        Publish
                       </button>
                       <button
                         type="button"
                         onClick={() =>
                           setConfirmAction({
-                            title: `Rotate Agent Token for ${srv.name}?`,
+                            title: `Rotate Pull Token for ${srv.name}?`,
                             description:
-                              "The current bearer token will be immediately revoked. You must update /etc/ironwall-agent/config.toml on this node.",
+                              "The current Bearer token for /api/v1/pull/nftables.conf will be immediately revoked.",
                             confirmLabel: "Rotate Token",
                             danger: true,
                             run: async () => {
                               const creds = await api.rotateToken(srv.id);
                               setCredentials(creds);
-                              notify("success", `Rotated agent token for ${srv.name}.`);
+                              notify("success", `Rotated pull token for ${srv.name}.`);
                             },
                           })
                         }
@@ -296,7 +297,7 @@ export function DashboardPage({
           <div className="w-full max-w-md rounded-xl border border-slate-700 bg-slate-900 p-6 shadow-2xl">
             <h3 className="text-lg font-semibold text-white">Register New Node</h3>
             <p className="mt-1 text-xs text-slate-400">
-              Creates a server record and generates a one-time agent token.
+              Creates a server record and generates a one-time Bearer pull token.
             </p>
             <form onSubmit={handleRegister} className="mt-4 space-y-4">
               <div>
@@ -346,39 +347,60 @@ export function DashboardPage({
         </div>
       )}
 
-      {/* One-Time Credentials Modal */}
+      {/* One-Time Pull Credentials Modal */}
       {credentials && (
         <div
           className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4"
           role="dialog"
           aria-modal="true"
         >
-          <div className="w-full max-w-xl rounded-xl border border-emerald-500/40 bg-slate-900 p-6 shadow-2xl">
-            <h3 className="text-lg font-semibold text-white">
-              Agent Credentials — {credentials.server_name}
-            </h3>
-            <p className="mt-1 text-xs text-amber-300">
-              Save this token now. It is stored only as an Argon2/SHA-256 hash and will not be shown again.
-            </p>
-            <div className="mt-4">
+          <div className="w-full max-w-2xl rounded-xl border border-emerald-500/40 bg-slate-900 p-6 shadow-2xl space-y-4">
+            <div>
+              <h3 className="text-lg font-semibold text-white">
+                Server Pull Credentials — {credentials.server_name}
+              </h3>
+              <p className="mt-1 text-xs text-amber-300">
+                Save this Bearer token now. It is stored only as a SHA-256 hash and will not be shown again.
+              </p>
+            </div>
+
+            <div>
+              <div className="flex items-center justify-between mb-1.5">
+                <span className="text-xs font-medium text-slate-300">Server Pull Token</span>
+                <button
+                  type="button"
+                  onClick={() => copyText(credentials.server_token, "token")}
+                  className="inline-flex items-center gap-1.5 rounded-md border border-slate-700 bg-slate-800 px-2.5 py-1 text-xs font-medium text-slate-200 hover:bg-slate-700"
+                >
+                  {copiedToken ? <Check className="h-3.5 w-3.5 text-emerald-400" /> : <Copy className="h-3.5 w-3.5" />}
+                  {copiedToken ? "Copied" : "Copy Token"}
+                </button>
+              </div>
+              <pre className="overflow-x-auto rounded-lg border border-slate-800 bg-slate-950 p-3 text-xs text-indigo-300">
+                {credentials.server_token}
+              </pre>
+            </div>
+
+            <div>
               <div className="flex items-center justify-between mb-1.5">
                 <span className="text-xs font-medium text-slate-300">
-                  /etc/ironwall-agent/config.toml
+                  Manual Pull, Validate (nft -c -f) & Apply Command
                 </span>
                 <button
                   type="button"
-                  onClick={() => copyConfig(credentials.config_toml)}
+                  onClick={() => copyText(credentials.pull_command, "cmd")}
                   className="inline-flex items-center gap-1.5 rounded-md bg-emerald-600 px-3 py-1 text-xs font-medium text-white hover:bg-emerald-500"
                 >
-                  {copied ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
-                  {copied ? "Copied" : "Copy config.toml"}
+                  {copiedCmd ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
+                  {copiedCmd ? "Copied" : "Copy Command"}
                 </button>
               </div>
               <pre className="overflow-x-auto rounded-lg border border-slate-800 bg-slate-950 p-3 text-xs text-emerald-300">
-                {credentials.config_toml}
+                {credentials.pull_command}
               </pre>
             </div>
-            <div className="mt-5 flex justify-end">
+
+            <div className="flex justify-end pt-2">
               <button
                 type="button"
                 onClick={() => setCredentials(null)}

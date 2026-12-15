@@ -4,7 +4,6 @@ import {
   Server,
   Layers,
   FileDiff,
-  Activity,
   ScrollText,
   LogOut,
 } from "lucide-react";
@@ -14,7 +13,6 @@ import { LoginPage } from "./pages/LoginPage";
 import { DashboardPage } from "./pages/DashboardPage";
 import { SetsPage } from "./pages/SetsPage";
 import { PreviewPage } from "./pages/PreviewPage";
-import { RuntimePage } from "./pages/RuntimePage";
 import { AuditPage } from "./pages/AuditPage";
 import type {
   GroupItem,
@@ -25,7 +23,7 @@ import type {
   ToastMessage,
 } from "./types";
 
-type Tab = "dashboard" | "sets" | "preview" | "runtime" | "audit";
+type Tab = "dashboard" | "sets" | "preview" | "audit";
 
 export function App() {
   const [me, setMe] = useState<MeResponse | null>(null);
@@ -120,8 +118,7 @@ export function App() {
   const navItems: { id: Tab; label: string; icon: typeof Server }[] = [
     { id: "dashboard", label: "Fleet", icon: Server },
     { id: "sets", label: "Sets & Rules", icon: Layers },
-    { id: "preview", label: "Preview & Diff", icon: FileDiff },
-    { id: "runtime", label: "Runtime", icon: Activity },
+    { id: "preview", label: "Preview & Download", icon: FileDiff },
     { id: "audit", label: "Audit Logs", icon: ScrollText },
   ];
 
@@ -197,14 +194,7 @@ export function App() {
             servers={servers}
             selectedServerId={selectedServerId}
             onSelectServer={setSelectedServerId}
-            notify={notify}
-          />
-        )}
-        {tab === "runtime" && (
-          <RuntimePage
-            servers={servers}
-            selectedServerId={selectedServerId}
-            onSelectServer={setSelectedServerId}
+            onRefresh={loadCoreData}
             notify={notify}
           />
         )}

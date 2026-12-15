@@ -3,7 +3,6 @@ import type {
   GroupItem,
   MeResponse,
   PreviewResponse,
-  RuntimeResponse,
   ServerCredentials,
   ServerItem,
   SetCatalogItem,
@@ -113,43 +112,24 @@ export const api = {
     }),
   getPreview: (serverId: number) =>
     request<PreviewResponse>(`/api/v1/admin/servers/${serverId}/preview`),
+  downloadConfigUrl: (serverId: number) =>
+    `/api/v1/admin/servers/${serverId}/download`,
+  publishServer: (serverId: number) =>
+    request<{ server_id: number; revision: number; config_sha256: string }>(
+      `/api/v1/admin/servers/${serverId}/publish`,
+      { method: "POST" }
+    ),
+  publishAll: () =>
+    request<{ server_count: number; server_ids: number[] }>(
+      "/api/v1/admin/publish-all",
+      { method: "POST" }
+    ),
   rollbackServer: (serverId: number, targetRevision: number) =>
     request<{ server_id: number; target_revision: number; new_revision: number }>(
       `/api/v1/admin/servers/${serverId}/rollback`,
       {
         method: "POST",
         body: JSON.stringify({ target_revision: targetRevision }),
-      }
-    ),
-  rolloutCanary: (serverId: number) =>
-    request<{ server_count: number; server_ids: number[] }>(
-      "/api/v1/admin/rollout/canary",
-      {
-        method: "POST",
-        body: JSON.stringify({ server_id: serverId }),
-      }
-    ),
-  rolloutDeployAll: () =>
-    request<{ server_count: number; server_ids: number[] }>(
-      "/api/v1/admin/rollout/deploy-all",
-      { method: "POST" }
-    ),
-  getRuntime: (serverId: number) =>
-    request<RuntimeResponse>(`/api/v1/admin/servers/${serverId}/runtime`),
-  runtimeUnban: (serverId: number, setName: string, ip: string) =>
-    request<{ server_id: number; set_name: string; ip: string }>(
-      `/api/v1/admin/servers/${serverId}/runtime/unban`,
-      {
-        method: "POST",
-        body: JSON.stringify({ set_name: setName, ip }),
-      }
-    ),
-  runtimePromote: (serverId: number, ip: string, label?: string) =>
-    request<{ server_id: number; ip: string; label: string }>(
-      `/api/v1/admin/servers/${serverId}/runtime/promote`,
-      {
-        method: "POST",
-        body: JSON.stringify({ ip, label: label || null }),
       }
     ),
   listAuditLogs: (limit = 100) =>

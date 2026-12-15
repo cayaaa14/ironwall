@@ -1,15 +1,11 @@
-use axum::extract::{Form, Query, State};
-use axum::http::{header, HeaderMap, StatusCode};
+use axum::extract::{Query, State};
 use axum::response::{IntoResponse, Redirect, Response};
+use serde::Deserialize;
 use tower_sessions::Session;
 
-use crate::auth::{constant_time_eq, generate_random_hex, verify_password};
+use crate::auth::{constant_time_eq, generate_random_hex};
 use crate::db::NewAuditLog;
 
-use super::rate_limit::client_ip_key;
-use super::templates::{
-    render_template, CsrfOnlyForm, LoginTemplate, OidcCallbackQuery, PasswordLoginForm,
-};
 use super::{WebError, WebState};
 
 const SESSION_ADMIN_EMAIL: &str = "admin_email";
@@ -18,36 +14,13 @@ const SESSION_OIDC_STATE: &str = "oidc_state";
 const SESSION_OIDC_NONCE: &str = "oidc_nonce";
 const SESSION_OIDC_PKCE: &str = "oidc_pkce_verifier";
 
-fn wants_json(headers: &HeaderMap) -> bool {
-    headers
-        .get(header::ACCEPT)
-        .and_then(|v| v.to_str().ok())
-        .map(|v| v.contains("application/json"))
-        .unwrap_or(false)
+#[derive(Deserialize)]
+pub(super) struct OidcCallbackQuery {
+    code: String,
+    state: String,
 }
 
-pub(super) async fn require_admin(
-    session: &Session,
-    headers: &HeaderMap,
-) -> Result<String, WebError> {
-    let email = session
-        .get::<String>(SESSION_ADMIN_EMAIL)
-        .await
-        .ok()
-        .flatten();
-    match email {
-        Some(addr) if !addr.is_empty() => Ok(addr),
-        _ => {
-            if wants_json(headers) {
-                Err(WebError::Unauthorized("unauthorized".to_string()))
-            } else {
-                Err(WebError::Redirect("/login".to_string()))
-            }
-        }
-    }
-}
-
-pub(super) async fn ensure_csrf_token(session: &Session) -> Result<String, WebError> {
+async fn ensure_csrf_token(session: &Session) -> Result<String, WebError> {
     if let Ok(Some(existing)) = session.get::<String>(SESSION_CSRF_TOKEN).await {
         if !existing.is_empty() {
             return Ok(existing);
@@ -60,38 +33,6 @@ pub(super) async fn ensure_csrf_token(session: &Session) -> Result<String, WebEr
         .await
         .map_err(|_| WebError::Internal("session error".to_string()))?;
     Ok(token)
-}
-
-pub(super) async fn verify_csrf(session: &Session, provided: Option<&str>) -> Result<(), WebError> {
-    let expected = session
-        .get::<String>(SESSION_CSRF_TOKEN)
-        .await
-        .ok()
-        .flatten();
-    match (expected, provided) {
-        (Some(exp), Some(got)) if !exp.is_empty() && constant_time_eq(&exp, got) => Ok(()),
-        _ => Err(WebError::Forbidden(
-            "invalid or missing CSRF token".to_string(),
-        )),
-    }
-}
-
-pub(super) async fn login_page(
-    State(state): State<WebState>,
-    headers: HeaderMap,
-) -> Result<Response, WebError> {
-    let ip = client_ip_key(&headers);
-    if !state.login_limiter.check_and_record(&format!("get:{ip}")) {
-        return Err(WebError::TooManyRequests(
-            "too many login requests".to_string(),
-        ));
-    }
-    let tpl = LoginTemplate {
-        google_sso_enabled: state.oidc.is_some(),
-        password_auth_enabled: state.auth_config.password_auth_enabled,
-        error_message: None,
-    };
-    render_template(StatusCode::OK, &tpl)
 }
 
 pub(super) async fn oidc_start(
@@ -217,80 +158,4 @@ pub(super) async fn oidc_callback(
         .await;
 
     Ok(Redirect::to("/").into_response())
-}
-
-pub(super) async fn password_login(
-    State(state): State<WebState>,
-    session: Session,
-    headers: HeaderMap,
-    Form(form): Form<PasswordLoginForm>,
-) -> Result<Response, WebError> {
-    let ip = client_ip_key(&headers);
-    if !state.login_limiter.check_and_record(&format!("post:{ip}")) {
-        return Err(WebError::TooManyRequests(
-            "too many login attempts".to_string(),
-        ));
-    }
-    if !state.auth_config.password_auth_enabled {
-        return Err(WebError::Forbidden(
-            "password authentication is disabled".to_string(),
-        ));
-    }
-
-    let email = form.email.trim().to_ascii_lowercase();
-    let user = state.repo.get_admin_user_by_email(&email).await?;
-
-    let valid = user
-        .as_ref()
-        .map(|u| verify_password(&form.password, &u.password_hash))
-        .unwrap_or(false);
-
-    if !valid {
-        let _ = state
-            .repo
-            .append_audit_log(NewAuditLog {
-                actor: email.clone(),
-                action: "password_login_failed".to_string(),
-                target_type: "auth".to_string(),
-                target_id: email,
-                detail_json: "{}".to_string(),
-            })
-            .await;
-        let tpl = LoginTemplate {
-            google_sso_enabled: state.oidc.is_some(),
-            password_auth_enabled: state.auth_config.password_auth_enabled,
-            error_message: Some("Invalid email or password.".to_string()),
-        };
-        return render_template(StatusCode::UNAUTHORIZED, &tpl);
-    }
-
-    session
-        .insert(SESSION_ADMIN_EMAIL, email.clone())
-        .await
-        .map_err(|_| WebError::Internal("session error".to_string()))?;
-    ensure_csrf_token(&session).await?;
-
-    let _ = state
-        .repo
-        .append_audit_log(NewAuditLog {
-            actor: email.clone(),
-            action: "password_login".to_string(),
-            target_type: "auth".to_string(),
-            target_id: email,
-            detail_json: "{}".to_string(),
-        })
-        .await;
-
-    Ok(Redirect::to("/").into_response())
-}
-
-pub(super) async fn logout(
-    session: Session,
-    headers: HeaderMap,
-    Form(form): Form<CsrfOnlyForm>,
-) -> Result<Response, WebError> {
-    require_admin(&session, &headers).await?;
-    verify_csrf(&session, form._csrf.as_deref()).await?;
-    let _ = session.flush().await;
-    Ok(Redirect::to("/login").into_response())
 }

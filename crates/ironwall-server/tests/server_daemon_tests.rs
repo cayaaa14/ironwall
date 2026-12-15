@@ -1,15 +1,12 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::collections::HashMap;
-use std::sync::Arc;
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
-use ed25519_dalek::SigningKey;
 use ironwall_server::app::{build_combined_router, ServerConfig};
 use ironwall_server::auth::AuthConfig;
 use ironwall_server::db::Repository;
-use ironwall_server::keys::KeyManager;
 use ironwall_server::rollout::RolloutService;
 use tower::ServiceExt;
 
@@ -29,10 +26,6 @@ fn server_config_parses_defaults_and_custom_environment_variables() {
     env.insert(
         "IRONWALL_DATABASE_URL".to_string(),
         "sqlite:///tmp/test-ironwall.db".to_string(),
-    );
-    env.insert(
-        "IRONWALL_KEY_PATH".to_string(),
-        "/tmp/ironwall-signing.key".to_string(),
     );
     env.insert(
         "IRONWALL_ALLOWED_ADMIN_EMAILS".to_string(),
@@ -57,7 +50,6 @@ fn server_config_parses_defaults_and_custom_environment_variables() {
     let cfg = ServerConfig::from_env_map(&env).unwrap();
     assert_eq!(cfg.bind_addr.to_string(), "127.0.0.1:9090");
     assert_eq!(cfg.database_url, "sqlite:///tmp/test-ironwall.db");
-    assert_eq!(cfg.key_path.to_str().unwrap(), "/tmp/ironwall-signing.key");
     assert_eq!(
         cfg.auth.allowed_admin_emails,
         vec!["a@example.com".to_string(), "b@example.com".to_string()]
@@ -80,37 +72,47 @@ fn server_config_parses_defaults_and_custom_environment_variables() {
 }
 
 #[tokio::test]
-async fn combined_router_serves_both_web_ui_and_agent_api() {
+async fn combined_router_serves_healthz_admin_api_and_pull_api() {
     let repo = Repository::connect("sqlite::memory:").await.unwrap();
     repo.run_migrations().await.unwrap();
-    let keys = Arc::new(KeyManager::from_signing_key(SigningKey::from_bytes(
-        &[42u8; 32],
-    )));
-    let rollout = RolloutService::new(repo.clone(), Arc::clone(&keys));
-    let app = build_combined_router(repo, keys, rollout, AuthConfig::default_for_tests(), None);
+    let rollout = RolloutService::new(repo.clone());
+    let app = build_combined_router(repo, rollout, AuthConfig::default_for_tests(), None);
 
-    // Web UI route works
-    let login_res = app
+    // Healthz route works
+    let hz_res = app
         .clone()
         .oneshot(
             Request::builder()
-                .uri("/login")
+                .uri("/healthz")
                 .body(Body::empty())
                 .unwrap(),
         )
         .await
         .unwrap();
-    assert_eq!(login_res.status(), StatusCode::OK);
+    assert_eq!(hz_res.status(), StatusCode::OK);
 
-    // Agent API route works (returns 401 without Bearer token)
-    let api_res = app
+    // Admin JSON API route works
+    let me_res = app
+        .clone()
         .oneshot(
             Request::builder()
-                .uri("/api/v1/agent/manifest")
+                .uri("/api/v1/admin/me")
                 .body(Body::empty())
                 .unwrap(),
         )
         .await
         .unwrap();
-    assert_eq!(api_res.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(me_res.status(), StatusCode::OK);
+
+    // Manual Pull API route works (returns 401 without Bearer token)
+    let pull_res = app
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/pull/nftables.conf")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(pull_res.status(), StatusCode::UNAUTHORIZED);
 }

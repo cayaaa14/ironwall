@@ -1,4 +1,4 @@
-use ironwall_shared::models::{ApplyMode, KernelEventKind};
+use ironwall_shared::models::ApplyMode;
 use sqlx::FromRow;
 
 #[derive(Debug, Clone, PartialEq, Eq, FromRow)]
@@ -114,50 +114,6 @@ pub struct NewAuditLog {
     pub target_type: String,
     pub target_id: String,
     pub detail_json: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, FromRow)]
-pub struct TelemetrySnapshotRecord {
-    pub id: i64,
-    pub server_id: i64,
-    pub active_revision: i64,
-    pub banned_ips_json: String,
-    pub banned_ipv6_json: String,
-    pub knock_allowed_ips_json: String,
-    pub knock_allowed_ipv6_json: String,
-    pub reported_at: i64,
-}
-
-#[derive(Debug, Clone)]
-pub struct NewTelemetrySnapshot {
-    pub server_id: i64,
-    pub active_revision: u64,
-    pub banned_ips_json: String,
-    pub banned_ipv6_json: String,
-    pub knock_allowed_ips_json: String,
-    pub knock_allowed_ipv6_json: String,
-    pub reported_at: i64,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, FromRow)]
-pub struct SecurityEventRecord {
-    pub id: i64,
-    pub server_id: i64,
-    pub kind: String,
-    pub source_ip: String,
-    pub dest_port: Option<i64>,
-    pub observed_at: i64,
-    pub raw_line: Option<String>,
-}
-
-#[derive(Debug, Clone)]
-pub struct NewSecurityEvent {
-    pub server_id: i64,
-    pub kind: KernelEventKind,
-    pub source_ip: String,
-    pub dest_port: Option<u16>,
-    pub observed_at: i64,
-    pub raw_line: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, FromRow)]

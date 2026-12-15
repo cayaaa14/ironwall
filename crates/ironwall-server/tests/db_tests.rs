@@ -1,10 +1,9 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use ironwall_server::db::{
-    NewAuditLog, NewConfigRevision, NewGroup, NewSecurityEvent, NewServer, NewSetEntry,
-    NewTelemetrySnapshot, Repository,
+    NewAuditLog, NewConfigRevision, NewGroup, NewServer, NewSetEntry, Repository,
 };
-use ironwall_shared::models::{ApplyMode, KernelEventKind};
+use ironwall_shared::models::ApplyMode;
 use tempfile::NamedTempFile;
 
 #[tokio::test]
@@ -95,7 +94,7 @@ async fn runs_migrations_and_performs_crud_across_all_tables_in_memory() {
             config_sha256: "abc123".to_string(),
             nftables_conf: Some("flush ruleset\n".to_string()),
             deltas_json: "[]".to_string(),
-            signature_hex: "deadbeef".to_string(),
+            signature_hex: String::new(),
         })
         .await
         .unwrap();
@@ -120,48 +119,6 @@ async fn runs_migrations_and_performs_crud_across_all_tables_in_memory() {
         .unwrap();
     assert_eq!(log.actor, "admin@example.com");
     assert_eq!(repo.list_audit_logs(10).await.unwrap().len(), 1);
-
-    // 7. telemetry_snapshots
-    let snap = repo
-        .insert_telemetry_snapshot(NewTelemetrySnapshot {
-            server_id: server.id,
-            active_revision: 1,
-            banned_ips_json: "[\"192.0.2.99\"]".to_string(),
-            banned_ipv6_json: "[]".to_string(),
-            knock_allowed_ips_json: "[]".to_string(),
-            knock_allowed_ipv6_json: "[]".to_string(),
-            reported_at: 1_765_620_000,
-        })
-        .await
-        .unwrap();
-    assert_eq!(snap.active_revision, 1);
-    let latest_snap = repo
-        .latest_telemetry_snapshot(server.id)
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(latest_snap.reported_at, 1_765_620_000);
-
-    // 8. security_events
-    let evt = repo
-        .insert_security_event(NewSecurityEvent {
-            server_id: server.id,
-            kind: KernelEventKind::InternalDeny,
-            source_ip: "10.10.9.9".to_string(),
-            dest_port: Some(5432),
-            observed_at: 1_765_620_100,
-            raw_line: Some("nft-internal-deny: SRC=10.10.9.9 DPT=5432".to_string()),
-        })
-        .await
-        .unwrap();
-    assert_eq!(evt.dest_port, Some(5432));
-    assert_eq!(
-        repo.list_security_events(server.id, 10)
-            .await
-            .unwrap()
-            .len(),
-        1
-    );
 }
 
 #[tokio::test]

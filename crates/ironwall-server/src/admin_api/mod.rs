@@ -1,5 +1,5 @@
+mod audit;
 mod auth;
-mod runtime;
 mod servers;
 mod sets;
 
@@ -117,6 +117,23 @@ pub fn routes() -> Router<WebState> {
             "/api/v1/admin/servers/{id}/rotate-token",
             post(servers::rotate_server_token),
         )
+        .route(
+            "/api/v1/admin/servers/{id}/preview",
+            get(servers::preview_server),
+        )
+        .route(
+            "/api/v1/admin/servers/{id}/download",
+            get(servers::download_server_config),
+        )
+        .route(
+            "/api/v1/admin/servers/{id}/publish",
+            post(servers::publish_server),
+        )
+        .route(
+            "/api/v1/admin/servers/{id}/rollback",
+            post(servers::rollback_server),
+        )
+        .route("/api/v1/admin/publish-all", post(servers::publish_all))
         .route("/api/v1/admin/groups", get(servers::list_groups))
         .route("/api/v1/admin/set-catalog", get(sets::set_catalog))
         .route(
@@ -124,33 +141,5 @@ pub fn routes() -> Router<WebState> {
             get(sets::list_sets).post(sets::create_set_entry),
         )
         .route("/api/v1/admin/sets/{id}", delete(sets::delete_set_entry))
-        .route(
-            "/api/v1/admin/servers/{id}/preview",
-            get(servers::preview_server),
-        )
-        .route(
-            "/api/v1/admin/servers/{id}/rollback",
-            post(servers::rollback_server),
-        )
-        .route(
-            "/api/v1/admin/rollout/canary",
-            post(servers::rollout_canary),
-        )
-        .route(
-            "/api/v1/admin/rollout/deploy-all",
-            post(servers::rollout_deploy_all),
-        )
-        .route(
-            "/api/v1/admin/servers/{id}/runtime",
-            get(runtime::server_runtime),
-        )
-        .route(
-            "/api/v1/admin/servers/{id}/runtime/unban",
-            post(runtime::runtime_unban),
-        )
-        .route(
-            "/api/v1/admin/servers/{id}/runtime/promote",
-            post(runtime::runtime_promote),
-        )
-        .route("/api/v1/admin/audit-logs", get(runtime::list_audit_logs))
+        .route("/api/v1/admin/audit-logs", get(audit::list_audit_logs))
 }

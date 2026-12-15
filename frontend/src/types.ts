@@ -16,12 +16,9 @@ export interface ServerItem {
   enable_public_udp: boolean;
   enable_port_knock: boolean;
   enable_trap_ban: boolean;
-  active_revision: number;
   desired_revision: number;
-  active_sha256: string | null;
   sync_status: string;
   status_label: string;
-  last_error: string | null;
   last_seen_at: number | null;
 }
 
@@ -29,9 +26,8 @@ export interface ServerCredentials {
   server_id: number;
   server_name: string;
   hostname: string;
-  agent_token: string;
-  verifying_key_hex: string;
-  config_toml: string;
+  server_token: string;
+  pull_command: string;
 }
 
 export interface GroupItem {
@@ -74,25 +70,6 @@ export interface PreviewResponse {
   rendered_conf: string;
   diff_lines: string[];
   revisions: RevisionItem[];
-}
-
-export interface SecurityEventItem {
-  id: number;
-  kind: string;
-  source_ip: string;
-  dest_port: number | null;
-  observed_at: number;
-  raw_line: string | null;
-}
-
-export interface RuntimeResponse {
-  server_id: number;
-  server_name: string;
-  banned_ips: string[];
-  banned_ipv6: string[];
-  knock_allowed_ips: string[];
-  knock_allowed_ipv6: string[];
-  security_events: SecurityEventItem[];
 }
 
 export interface AuditLogItem {

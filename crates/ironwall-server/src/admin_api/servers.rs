@@ -1,37 +1,56 @@
 use axum::extract::{Path, State};
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::{header, HeaderMap, HeaderName, HeaderValue, StatusCode};
+use axum::response::{IntoResponse, Response};
 use axum::Json;
-use ironwall_shared::now_unix_secs;
+use ironwall_shared::crypto::sha256_hex;
 use serde::{Deserialize, Serialize};
 use tower_sessions::Session;
 
 use crate::auth::generate_random_hex;
 use crate::db::{NewAuditLog, NewServer, ServerRecord};
-use crate::keys::hash_agent_token;
+use crate::keys::hash_server_token;
 use crate::web::WebState;
 
 use super::{require_admin_json, verify_csrf_header, ApiError};
 
-fn status_label(sync_status: &str) -> &'static str {
+fn status_label(sync_status: &str, desired_revision: i64) -> &'static str {
+    if desired_revision == 0 {
+        return "Draft";
+    }
     match sync_status {
-        "applied" => "In Sync",
-        "pending" => "Pending",
-        "drift" => "Drift",
+        "published" | "applied" => "Published",
         "rolled_back" => "Rolled Back",
-        "unreachable" => "Unreachable",
-        "failed" => "Failed",
-        _ => "Pending",
+        _ => "Published",
     }
 }
 
-fn build_agent_config_toml(agent_token: &str, verifying_key_hex: &str) -> String {
+fn sanitize_filename_segment(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    if cleaned.is_empty() {
+        "server".to_string()
+    } else {
+        cleaned
+    }
+}
+
+fn build_pull_command(server_token: &str) -> String {
     format!(
-        r#"control_plane_url = "https://ironwall.example.internal"
-agent_token = "{agent_token}"
-verifying_key_hex = "{verifying_key_hex}"
-poll_interval_secs = 30
-confirm_timeout_secs = 30
-"#
+        r#"curl -fsSL -H "Authorization: Bearer {server_token}" \
+  https://ironwall.example.internal/api/v1/pull/nftables.conf \
+  -o /tmp/nftables.conf.new && \
+sudo nft -c -f /tmp/nftables.conf.new && \
+sudo cp /etc/nftables.conf /etc/nftables.conf.bak && \
+sudo mv /tmp/nftables.conf.new /etc/nftables.conf && \
+sudo nft -f /etc/nftables.conf"#
     )
 }
 
@@ -46,18 +65,15 @@ pub(super) struct ServerItem {
     enable_public_udp: bool,
     enable_port_knock: bool,
     enable_trap_ban: bool,
-    active_revision: i64,
     desired_revision: i64,
-    active_sha256: Option<String>,
     sync_status: String,
     status_label: &'static str,
-    last_error: Option<String>,
     last_seen_at: Option<i64>,
 }
 
 impl From<ServerRecord> for ServerItem {
     fn from(s: ServerRecord) -> Self {
-        let label = status_label(&s.sync_status);
+        let label = status_label(&s.sync_status, s.desired_revision);
         Self {
             id: s.id,
             name: s.name,
@@ -68,12 +84,9 @@ impl From<ServerRecord> for ServerItem {
             enable_public_udp: s.enable_public_udp,
             enable_port_knock: s.enable_port_knock,
             enable_trap_ban: s.enable_trap_ban,
-            active_revision: s.active_revision,
             desired_revision: s.desired_revision,
-            active_sha256: s.active_sha256,
             sync_status: s.sync_status,
             status_label: label,
-            last_error: s.last_error,
             last_seen_at: s.last_seen_at,
         }
     }
@@ -101,9 +114,8 @@ pub(super) struct ServerCredentialsResponse {
     server_id: i64,
     server_name: String,
     hostname: String,
-    agent_token: String,
-    verifying_key_hex: String,
-    config_toml: String,
+    server_token: String,
+    pull_command: String,
 }
 
 #[derive(Serialize)]
@@ -148,13 +160,15 @@ pub(super) struct RollbackResponse {
     new_revision: i64,
 }
 
-#[derive(Deserialize)]
-pub(super) struct CanaryRolloutRequest {
+#[derive(Serialize)]
+pub(super) struct PublishServerResponse {
     server_id: i64,
+    revision: i64,
+    config_sha256: String,
 }
 
 #[derive(Serialize)]
-pub(super) struct RolloutResponse {
+pub(super) struct PublishAllResponse {
     server_count: usize,
     server_ids: Vec<i64>,
 }
@@ -190,7 +204,7 @@ pub(super) async fn register_server(
     let token_suffix = generate_random_hex(24)
         .map_err(|_| ApiError::Internal("token generation failed".to_string()))?;
     let raw_token = format!("iw_{token_suffix}");
-    let token_hash = hash_agent_token(&raw_token);
+    let token_hash = hash_server_token(&raw_token);
 
     let created = state
         .repo
@@ -223,8 +237,7 @@ pub(super) async fn register_server(
         })
         .await;
 
-    let verifying_key_hex = state.keys.verifying_key_hex();
-    let config_toml = build_agent_config_toml(&raw_token, &verifying_key_hex);
+    let pull_command = build_pull_command(&raw_token);
 
     Ok((
         StatusCode::CREATED,
@@ -232,9 +245,8 @@ pub(super) async fn register_server(
             server_id: created.id,
             server_name: created.name,
             hostname: created.hostname,
-            agent_token: raw_token,
-            verifying_key_hex,
-            config_toml,
+            server_token: raw_token,
+            pull_command,
         }),
     ))
 }
@@ -257,7 +269,7 @@ pub(super) async fn rotate_server_token(
     let token_suffix = generate_random_hex(24)
         .map_err(|_| ApiError::Internal("token generation failed".to_string()))?;
     let raw_token = format!("iw_{token_suffix}");
-    let token_hash = hash_agent_token(&raw_token);
+    let token_hash = hash_server_token(&raw_token);
 
     let updated = state
         .repo
@@ -271,23 +283,21 @@ pub(super) async fn rotate_server_token(
         .repo
         .append_audit_log(NewAuditLog {
             actor: admin_email,
-            action: "rotate_agent_token".to_string(),
+            action: "rotate_server_token".to_string(),
             target_type: "server".to_string(),
             target_id: server_id.to_string(),
             detail_json: serde_json::json!({ "name": server.name }).to_string(),
         })
         .await;
 
-    let verifying_key_hex = state.keys.verifying_key_hex();
-    let config_toml = build_agent_config_toml(&raw_token, &verifying_key_hex);
+    let pull_command = build_pull_command(&raw_token);
 
     Ok(Json(ServerCredentialsResponse {
         server_id: server.id,
         server_name: server.name,
         hostname: server.hostname,
-        agent_token: raw_token,
-        verifying_key_hex,
-        config_toml,
+        server_token: raw_token,
+        pull_command,
     }))
 }
 
@@ -350,6 +360,133 @@ pub(super) async fn preview_server(
     }))
 }
 
+pub(super) async fn download_server_config(
+    State(state): State<WebState>,
+    session: Session,
+    Path(server_id): Path<i64>,
+) -> Result<Response, ApiError> {
+    require_admin_json(&session).await?;
+    let server = state
+        .repo
+        .get_server(server_id)
+        .await?
+        .ok_or_else(|| ApiError::NotFound("server not found".to_string()))?;
+
+    let latest = state.repo.latest_config_revision(server_id).await?;
+    let (conf, rev_num, sha) = match latest.and_then(|r| {
+        r.nftables_conf
+            .map(|c| (c, Some(r.revision), r.config_sha256))
+    }) {
+        Some(found) => found,
+        None => {
+            let preview = state
+                .rollout
+                .preview_server_config(server_id)
+                .await
+                .map_err(|_| ApiError::Internal("render failed".to_string()))?;
+            let digest = sha256_hex(preview.rendered_conf.as_bytes());
+            (preview.rendered_conf, None, digest)
+        }
+    };
+
+    let safe_name = sanitize_filename_segment(&server.name);
+    let disposition = format!("attachment; filename=\"{safe_name}-nftables.conf\"");
+
+    let mut resp_headers = HeaderMap::new();
+    resp_headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/plain; charset=utf-8"),
+    );
+    if let Ok(val) = HeaderValue::from_str(&disposition) {
+        resp_headers.insert(header::CONTENT_DISPOSITION, val);
+    }
+    if let Some(rev) = rev_num {
+        if let Ok(val) = HeaderValue::from_str(&rev.to_string()) {
+            resp_headers.insert(HeaderName::from_static("x-ironwall-revision"), val);
+        }
+    }
+    if let Ok(val) = HeaderValue::from_str(&sha) {
+        resp_headers.insert(HeaderName::from_static("x-ironwall-sha256"), val);
+    }
+
+    Ok((StatusCode::OK, resp_headers, conf).into_response())
+}
+
+pub(super) async fn publish_server(
+    State(state): State<WebState>,
+    session: Session,
+    headers: HeaderMap,
+    Path(server_id): Path<i64>,
+) -> Result<Json<PublishServerResponse>, ApiError> {
+    let admin_email = require_admin_json(&session).await?;
+    verify_csrf_header(&session, &headers).await?;
+
+    let created = state
+        .rollout
+        .publish_servers(&[server_id])
+        .await
+        .map_err(|_| ApiError::Unprocessable("publish failed".to_string()))?;
+
+    let rev = created
+        .into_iter()
+        .next()
+        .ok_or_else(|| ApiError::Internal("no revision produced".to_string()))?;
+
+    let _ = state
+        .repo
+        .append_audit_log(NewAuditLog {
+            actor: admin_email,
+            action: "publish_revision".to_string(),
+            target_type: "server".to_string(),
+            target_id: server_id.to_string(),
+            detail_json: serde_json::json!({
+                "revision": rev.revision,
+                "config_sha256": rev.config_sha256,
+            })
+            .to_string(),
+        })
+        .await;
+
+    Ok(Json(PublishServerResponse {
+        server_id,
+        revision: rev.revision,
+        config_sha256: rev.config_sha256,
+    }))
+}
+
+pub(super) async fn publish_all(
+    State(state): State<WebState>,
+    session: Session,
+    headers: HeaderMap,
+) -> Result<Json<PublishAllResponse>, ApiError> {
+    let admin_email = require_admin_json(&session).await?;
+    verify_csrf_header(&session, &headers).await?;
+
+    let servers = state.repo.list_servers().await?;
+    let ids: Vec<i64> = servers.iter().map(|s| s.id).collect();
+    state
+        .rollout
+        .publish_servers(&ids)
+        .await
+        .map_err(|_| ApiError::Unprocessable("publish all failed".to_string()))?;
+
+    let _ = state
+        .repo
+        .append_audit_log(NewAuditLog {
+            actor: admin_email,
+            action: "publish_all".to_string(),
+            target_type: "fleet".to_string(),
+            target_id: "all".to_string(),
+            detail_json: serde_json::json!({ "server_count": ids.len() }).to_string(),
+        })
+        .await;
+
+    Ok(Json(PublishAllResponse {
+        server_count: ids.len(),
+        server_ids: ids,
+    }))
+}
+
 pub(super) async fn rollback_server(
     State(state): State<WebState>,
     session: Session,
@@ -362,7 +499,7 @@ pub(super) async fn rollback_server(
 
     let created = state
         .rollout
-        .rollback_to_revision(server_id, req.target_revision, now_unix_secs())
+        .rollback_to_revision(server_id, req.target_revision)
         .await
         .map_err(|_| ApiError::Unprocessable("rollback failed".to_string()))?;
 
@@ -385,70 +522,5 @@ pub(super) async fn rollback_server(
         server_id,
         target_revision: req.target_revision,
         new_revision: created.revision,
-    }))
-}
-
-pub(super) async fn rollout_canary(
-    State(state): State<WebState>,
-    session: Session,
-    headers: HeaderMap,
-    Json(req): Json<CanaryRolloutRequest>,
-) -> Result<Json<RolloutResponse>, ApiError> {
-    let admin_email = require_admin_json(&session).await?;
-    verify_csrf_header(&session, &headers).await?;
-
-    state
-        .rollout
-        .rollout_to_servers(&[req.server_id], now_unix_secs())
-        .await
-        .map_err(|_| ApiError::Unprocessable("canary rollout failed".to_string()))?;
-
-    let _ = state
-        .repo
-        .append_audit_log(NewAuditLog {
-            actor: admin_email,
-            action: "rollout_canary".to_string(),
-            target_type: "server".to_string(),
-            target_id: req.server_id.to_string(),
-            detail_json: "{}".to_string(),
-        })
-        .await;
-
-    Ok(Json(RolloutResponse {
-        server_count: 1,
-        server_ids: vec![req.server_id],
-    }))
-}
-
-pub(super) async fn rollout_deploy_all(
-    State(state): State<WebState>,
-    session: Session,
-    headers: HeaderMap,
-) -> Result<Json<RolloutResponse>, ApiError> {
-    let admin_email = require_admin_json(&session).await?;
-    verify_csrf_header(&session, &headers).await?;
-
-    let servers = state.repo.list_servers().await?;
-    let ids: Vec<i64> = servers.iter().map(|s| s.id).collect();
-    state
-        .rollout
-        .rollout_to_servers(&ids, now_unix_secs())
-        .await
-        .map_err(|_| ApiError::Unprocessable("deploy all failed".to_string()))?;
-
-    let _ = state
-        .repo
-        .append_audit_log(NewAuditLog {
-            actor: admin_email,
-            action: "rollout_deploy_all".to_string(),
-            target_type: "fleet".to_string(),
-            target_id: "all".to_string(),
-            detail_json: serde_json::json!({ "server_count": ids.len() }).to_string(),
-        })
-        .await;
-
-    Ok(Json(RolloutResponse {
-        server_count: ids.len(),
-        server_ids: ids,
     }))
 }

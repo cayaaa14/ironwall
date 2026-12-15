@@ -36,4 +36,13 @@ impl Repository {
                 .await?;
         Ok(rows)
     }
+
+    /// Deletes expired persistent `web_sessions` rows whose `expiry_date <= now_unix`.
+    pub async fn prune_expired_sessions(&self, now_unix: i64) -> Result<u64, DbError> {
+        let res = sqlx::query("DELETE FROM web_sessions WHERE expiry_date <= ?")
+            .bind(now_unix)
+            .execute(&self.pool)
+            .await?;
+        Ok(res.rows_affected())
+    }
 }
