@@ -7,15 +7,14 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use axum::body::Body;
 use axum::http::{header, Method, Request, StatusCode};
-use ed25519_dalek::SigningKey;
 use http_body_util::BodyExt;
 use ironwall_server::auth::{
     create_admin_user, AuthConfig, AuthError, OidcAuthRequest, OidcProvider, OidcUserClaims,
 };
 use ironwall_server::db::Repository;
-use ironwall_server::keys::KeyManager;
 use ironwall_server::rollout::RolloutService;
 use ironwall_server::web::{build_web_router, WebState};
+use serde_json::json;
 use tower::ServiceExt;
 
 #[derive(Clone)]
@@ -54,39 +53,8 @@ impl OidcProvider for MockOidcProvider {
 async fn setup_web_state(auth_config: AuthConfig, oidc: Option<Arc<dyn OidcProvider>>) -> WebState {
     let repo = Repository::connect("sqlite::memory:").await.unwrap();
     repo.run_migrations().await.unwrap();
-    let keys = Arc::new(KeyManager::from_signing_key(SigningKey::from_bytes(
-        &[21u8; 32],
-    )));
-    let rollout = RolloutService::new(repo.clone(), Arc::clone(&keys));
-    WebState::new(repo, keys, rollout, auth_config, oidc)
-}
-
-#[tokio::test]
-async fn unauthenticated_admin_access_redirects_html_and_returns_401_for_json() {
-    let state = setup_web_state(AuthConfig::default_for_tests(), None).await;
-    let app = build_web_router(state);
-
-    // HTML request -> 302 redirect to /login
-    let res = app
-        .clone()
-        .oneshot(Request::builder().uri("/").body(Body::empty()).unwrap())
-        .await
-        .unwrap();
-    assert_eq!(res.status(), StatusCode::SEE_OTHER);
-    assert_eq!(res.headers().get(header::LOCATION).unwrap(), "/login");
-
-    // JSON request -> 401
-    let res_json = app
-        .oneshot(
-            Request::builder()
-                .uri("/")
-                .header(header::ACCEPT, "application/json")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(res_json.status(), StatusCode::UNAUTHORIZED);
+    let rollout = RolloutService::new(repo.clone());
+    WebState::new(repo, rollout, auth_config, oidc)
 }
 
 #[tokio::test]
@@ -155,18 +123,18 @@ async fn google_oidc_allows_verified_allowlisted_user_and_rejects_unverified_or_
         session_cookie
     };
 
-    // Authenticated GET / -> 200
-    let dash_res = app
+    // Authenticated GET /api/v1/admin/servers -> 200
+    let servers_res = app
         .oneshot(
             Request::builder()
-                .uri("/")
+                .uri("/api/v1/admin/servers")
                 .header(header::COOKIE, &active_cookie)
                 .body(Body::empty())
                 .unwrap(),
         )
         .await
         .unwrap();
-    assert_eq!(dash_res.status(), StatusCode::OK);
+    assert_eq!(servers_res.status(), StatusCode::OK);
 
     // 2. email_verified == false -> 403
     let oidc_unverified = Arc::new(MockOidcProvider {
@@ -297,31 +265,34 @@ async fn argon2_password_login_audit_logs_disable_flag_and_csrf_protection() {
         .oneshot(
             Request::builder()
                 .method(Method::POST)
-                .uri("/auth/password")
-                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
-                .body(Body::from("email=admin%40example.com&password=wrong"))
+                .uri("/api/v1/admin/login")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({"email": "admin@example.com", "password": "wrong"}).to_string(),
+                ))
                 .unwrap(),
         )
         .await
         .unwrap();
     assert_eq!(bad_res.status(), StatusCode::UNAUTHORIZED);
 
-    // Correct password -> 302 + session cookie
+    // Correct password -> 200 + session cookie
     let ok_res = app
         .clone()
         .oneshot(
             Request::builder()
                 .method(Method::POST)
-                .uri("/auth/password")
-                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .uri("/api/v1/admin/login")
+                .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(
-                    "email=admin%40example.com&password=SuperSecret%21123",
+                    json!({"email": "admin@example.com", "password": "SuperSecret!123"})
+                        .to_string(),
                 ))
                 .unwrap(),
         )
         .await
         .unwrap();
-    assert_eq!(ok_res.status(), StatusCode::SEE_OTHER);
+    assert_eq!(ok_res.status(), StatusCode::OK);
     let cookie = common::extract_cookie(&ok_res);
     assert!(!cookie.is_empty());
 
@@ -329,15 +300,17 @@ async fn argon2_password_login_audit_logs_disable_flag_and_csrf_protection() {
     assert!(logs.iter().any(|l| l.action == "password_login"));
     assert!(logs.iter().any(|l| l.action == "password_login_failed"));
 
-    // Authenticated POST mutation WITHOUT CSRF token -> 403
+    // Authenticated POST mutation WITHOUT CSRF header -> 403
     let no_csrf_res = app
         .oneshot(
             Request::builder()
                 .method(Method::POST)
-                .uri("/servers")
+                .uri("/api/v1/admin/servers")
                 .header(header::COOKIE, &cookie)
-                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
-                .body(Body::from("name=web-01&hostname=web-01.internal"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({"name": "web-01", "hostname": "web-01.internal"}).to_string(),
+                ))
                 .unwrap(),
         )
         .await
@@ -356,10 +329,11 @@ async fn argon2_password_login_audit_logs_disable_flag_and_csrf_protection() {
         .oneshot(
             Request::builder()
                 .method(Method::POST)
-                .uri("/auth/password")
-                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .uri("/api/v1/admin/login")
+                .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(
-                    "email=admin%40example.com&password=SuperSecret%21123",
+                    json!({"email": "admin@example.com", "password": "SuperSecret!123"})
+                        .to_string(),
                 ))
                 .unwrap(),
         )

@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { Copy, Check, RotateCcw } from "lucide-react";
+import { Copy, Check, RotateCcw, Download, Send, Terminal } from "lucide-react";
 import { api } from "../api";
 import { ConfirmModal } from "../components/ConfirmModal";
 import type { PreviewResponse, ServerItem } from "../types";
@@ -8,6 +8,7 @@ interface PreviewPageProps {
   servers: ServerItem[];
   selectedServerId: number | null;
   onSelectServer: (id: number) => void;
+  onRefresh: () => Promise<void>;
   notify: (kind: "success" | "error", text: string) => void;
 }
 
@@ -15,12 +16,15 @@ export function PreviewPage({
   servers,
   selectedServerId,
   onSelectServer,
+  onRefresh,
   notify,
 }: PreviewPageProps) {
   const activeId = selectedServerId ?? servers[0]?.id ?? null;
   const [preview, setPreview] = useState<PreviewResponse | null>(null);
   const [loading, setLoading] = useState(false);
-  const [copied, setCopied] = useState(false);
+  const [copiedConf, setCopiedConf] = useState(false);
+  const [copiedCmd, setCopiedCmd] = useState(false);
+  const [publishing, setPublishing] = useState(false);
   const [rollbackRev, setRollbackRev] = useState<number | null>(null);
   const [rollingBack, setRollingBack] = useState(false);
 
@@ -42,15 +46,53 @@ export function PreviewPage({
     }
   }, [activeId]);
 
+  const origin =
+    typeof window !== "undefined" && window.location.origin
+      ? window.location.origin
+      : "https://ironwall.example.internal";
+
+  const manualApplyCommand = `curl -fsSL -H "Authorization: Bearer <SERVER_TOKEN>" \\
+  ${origin}/api/v1/pull/nftables.conf \\
+  -o /tmp/nftables.conf.new && \\
+sudo nft -c -f /tmp/nftables.conf.new && \\
+sudo cp /etc/nftables.conf /etc/nftables.conf.bak && \\
+sudo mv /tmp/nftables.conf.new /etc/nftables.conf && \\
+sudo nft -f /etc/nftables.conf`;
+
   async function copyConf() {
     if (!preview) return;
     try {
       await navigator.clipboard.writeText(preview.rendered_conf);
-      setCopied(true);
-      setTimeout(() => setCopied(false), 2000);
+      setCopiedConf(true);
+      setTimeout(() => setCopiedConf(false), 2000);
       notify("success", "Copied nftables.conf to clipboard.");
     } catch {
       notify("error", "Clipboard access unavailable.");
+    }
+  }
+
+  async function copyApplyCommand() {
+    try {
+      await navigator.clipboard.writeText(manualApplyCommand);
+      setCopiedCmd(true);
+      setTimeout(() => setCopiedCmd(false), 2000);
+      notify("success", "Copied curl + nft apply command to clipboard.");
+    } catch {
+      notify("error", "Clipboard access unavailable.");
+    }
+  }
+
+  async function handlePublish() {
+    if (activeId === null) return;
+    setPublishing(true);
+    try {
+      const res = await api.publishServer(activeId);
+      notify("success", `Published revision ${res.revision}.`);
+      await Promise.all([loadPreview(activeId), onRefresh()]);
+    } catch (err) {
+      notify("error", err instanceof Error ? err.message : "Publish failed");
+    } finally {
+      setPublishing(false);
     }
   }
 
@@ -61,10 +103,10 @@ export function PreviewPage({
       const res = await api.rollbackServer(activeId, rollbackRev);
       notify(
         "success",
-        `Rolled back to revision ${res.target_revision} (staged as revision ${res.new_revision}).`
+        `Rolled back to revision ${res.target_revision} (published as revision ${res.new_revision}).`
       );
       setRollbackRev(null);
-      await loadPreview(activeId);
+      await Promise.all([loadPreview(activeId), onRefresh()]);
     } catch (err) {
       notify("error", err instanceof Error ? err.message : "Rollback failed");
     } finally {
@@ -75,7 +117,7 @@ export function PreviewPage({
   if (servers.length === 0) {
     return (
       <div className="rounded-xl border border-slate-800 bg-slate-900/60 p-8 text-center text-slate-400">
-        Register a server first to preview its rendered nftables.conf and revision diff.
+        Register a server first to preview, publish, and download its nftables.conf.
       </div>
     );
   }
@@ -84,23 +126,67 @@ export function PreviewPage({
     <div className="space-y-6">
       <div className="flex flex-wrap items-center justify-between gap-4">
         <div>
-          <h2 className="text-2xl font-bold text-white">Preview, Diff & Rollback</h2>
+          <h2 className="text-2xl font-bold text-white">Preview, Diff & Download</h2>
           <p className="text-sm text-slate-400">
-            Inspect pending config changes and roll back to any signed revision.
+            Inspect rendered nftables.conf changes, publish a new revision, download directly, or pull via curl.
           </p>
         </div>
-        <select
-          aria-label="Select server for preview"
-          value={activeId ?? ""}
-          onChange={(e) => onSelectServer(Number(e.target.value))}
-          className="rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-sm text-white"
-        >
-          {servers.map((s) => (
-            <option key={s.id} value={s.id}>
-              {s.name} ({s.hostname})
-            </option>
-          ))}
-        </select>
+        <div className="flex flex-wrap items-center gap-2">
+          <select
+            aria-label="Select server for preview"
+            value={activeId ?? ""}
+            onChange={(e) => onSelectServer(Number(e.target.value))}
+            className="rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-sm text-white"
+          >
+            {servers.map((s) => (
+              <option key={s.id} value={s.id}>
+                {s.name} ({s.hostname})
+              </option>
+            ))}
+          </select>
+          {activeId !== null && (
+            <>
+              <button
+                type="button"
+                disabled={publishing}
+                onClick={handlePublish}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3.5 py-2 text-sm font-semibold text-white hover:bg-indigo-500 disabled:opacity-50"
+              >
+                <Send className="h-4 w-4" />
+                {publishing ? "Publishing..." : "Publish Revision"}
+              </button>
+              <a
+                href={api.downloadConfigUrl(activeId)}
+                download
+                className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-500/40 bg-emerald-600/20 px-3.5 py-2 text-sm font-medium text-emerald-200 hover:bg-emerald-600/30"
+              >
+                <Download className="h-4 w-4" />
+                Download nftables.conf
+              </a>
+            </>
+          )}
+        </div>
+      </div>
+
+      {/* Copyable curl + nft -c -f + backup + apply box */}
+      <div className="rounded-xl border border-slate-800 bg-slate-900/70 p-4">
+        <div className="flex items-center justify-between mb-2">
+          <div className="flex items-center gap-2 text-sm font-semibold text-white">
+            <Terminal className="h-4 w-4 text-emerald-400" />
+            Manual Pull, Validate & Apply (curl + nft -c -f)
+          </div>
+          <button
+            type="button"
+            onClick={copyApplyCommand}
+            className="inline-flex items-center gap-1.5 rounded-md border border-slate-700 bg-slate-800 px-3 py-1.5 text-xs text-slate-200 hover:bg-slate-700"
+          >
+            {copiedCmd ? <Check className="h-3.5 w-3.5 text-emerald-400" /> : <Copy className="h-3.5 w-3.5" />}
+            {copiedCmd ? "Copied" : "Copy Command"}
+          </button>
+        </div>
+        <pre className="overflow-x-auto rounded-lg border border-slate-800 bg-slate-950 p-3 font-mono text-xs text-emerald-300">
+          {manualApplyCommand}
+        </pre>
       </div>
 
       {loading || !preview ? (
@@ -110,11 +196,11 @@ export function PreviewPage({
           {/* Colored Diff Viewer */}
           <div className="rounded-xl border border-slate-800 bg-slate-900/70 p-4">
             <h3 className="text-sm font-semibold text-white mb-3">
-              Pending Diff — {preview.server_name}
+              Unpublished Diff — {preview.server_name}
             </h3>
             {preview.diff_lines.length === 0 ? (
               <p className="text-xs text-slate-400">
-                No changes compared to the latest staged revision.
+                No changes compared to the latest published revision.
               </p>
             ) : (
               <pre
@@ -146,8 +232,8 @@ export function PreviewPage({
                 onClick={copyConf}
                 className="inline-flex items-center gap-1.5 rounded-md border border-slate-700 bg-slate-800 px-3 py-1.5 text-xs text-slate-200 hover:bg-slate-700"
               >
-                {copied ? <Check className="h-3.5 w-3.5 text-emerald-400" /> : <Copy className="h-3.5 w-3.5" />}
-                {copied ? "Copied" : "Copy"}
+                {copiedConf ? <Check className="h-3.5 w-3.5 text-emerald-400" /> : <Copy className="h-3.5 w-3.5" />}
+                {copiedConf ? "Copied" : "Copy"}
               </button>
             </div>
             <pre className="max-h-96 overflow-auto rounded-lg border border-slate-800 bg-slate-950 p-3 font-mono text-xs text-slate-200">
@@ -158,13 +244,12 @@ export function PreviewPage({
           {/* Revision History */}
           <div className="rounded-xl border border-slate-800 bg-slate-900/70 overflow-hidden">
             <div className="px-4 py-3 border-b border-slate-800">
-              <h3 className="text-sm font-semibold text-white">Revision History</h3>
+              <h3 className="text-sm font-semibold text-white">Published Revision History</h3>
             </div>
             <table className="min-w-full divide-y divide-slate-800 text-sm">
               <thead className="bg-slate-900 text-left text-xs uppercase tracking-wider text-slate-400">
                 <tr>
                   <th className="px-4 py-2.5">Revision</th>
-                  <th className="px-4 py-2.5">Apply Mode</th>
                   <th className="px-4 py-2.5">SHA-256</th>
                   <th className="px-4 py-2.5 text-right">Action</th>
                 </tr>
@@ -172,15 +257,14 @@ export function PreviewPage({
               <tbody className="divide-y divide-slate-800/80">
                 {preview.revisions.length === 0 ? (
                   <tr>
-                    <td colSpan={4} className="px-4 py-6 text-center text-slate-500">
-                      No revisions staged yet.
+                    <td colSpan={3} className="px-4 py-6 text-center text-slate-500">
+                      No revisions published yet. Click Publish Revision above.
                     </td>
                   </tr>
                 ) : (
                   preview.revisions.map((rev) => (
                     <tr key={rev.revision}>
                       <td className="px-4 py-2.5 font-mono text-white">rev {rev.revision}</td>
-                      <td className="px-4 py-2.5 text-xs text-slate-300">{rev.apply_mode}</td>
                       <td className="px-4 py-2.5 font-mono text-xs text-slate-400">
                         {rev.config_sha256.slice(0, 16)}…
                       </td>
@@ -206,7 +290,7 @@ export function PreviewPage({
       <ConfirmModal
         open={rollbackRev !== null}
         title={`Rollback to Revision ${rollbackRev ?? ""}?`}
-        description="A new monotonically increasing revision containing the target snapshot will be signed and staged for this server."
+        description="A new monotonically increasing revision containing the target snapshot will be published for this server."
         confirmLabel="Confirm Rollback"
         danger
         busy={rollingBack}

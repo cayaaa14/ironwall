@@ -3,6 +3,7 @@ import { describe, expect, it, vi } from "vitest";
 import { LoginPage } from "../pages/LoginPage";
 import { DashboardPage } from "../pages/DashboardPage";
 import { SetsPage } from "../pages/SetsPage";
+import { PreviewPage } from "../pages/PreviewPage";
 import type { GroupItem, ServerItem, SetCatalogItem } from "../types";
 
 const sampleCatalog: SetCatalogItem[] = [
@@ -35,12 +36,9 @@ const sampleServers: ServerItem[] = [
     enable_public_udp: false,
     enable_port_knock: true,
     enable_trap_ban: true,
-    active_revision: 2,
     desired_revision: 2,
-    active_sha256: "abc123",
-    sync_status: "applied",
-    status_label: "In Sync",
-    last_error: null,
+    sync_status: "published",
+    status_label: "Published",
     last_seen_at: 1765800000,
   },
 ];
@@ -82,7 +80,7 @@ describe("Ironwall React Frontend", () => {
     expect(screen.getByRole("button", { name: /register first server/i })).toBeInTheDocument();
   });
 
-  it("displays server status badge and opens confirmation modal before Deploy All", () => {
+  it("displays Published badge and opens confirmation modal before Publish All", () => {
     render(
       <DashboardPage
         servers={sampleServers}
@@ -92,11 +90,11 @@ describe("Ironwall React Frontend", () => {
       />
     );
     expect(screen.getByText("web-01")).toBeInTheDocument();
-    expect(screen.getAllByText("In Sync").length).toBeGreaterThanOrEqual(1);
+    expect(screen.getAllByText("Published").length).toBeGreaterThanOrEqual(1);
 
-    fireEvent.click(screen.getByRole("button", { name: /deploy all/i }));
+    fireEvent.click(screen.getByRole("button", { name: /publish all/i }));
     expect(screen.getByRole("dialog")).toBeInTheDocument();
-    expect(screen.getByText(/deploy to entire fleet/i)).toBeInTheDocument();
+    expect(screen.getByText(/publish revisions for entire fleet/i)).toBeInTheDocument();
   });
 
   it("renders Set Catalog metadata and swaps Scope selector to Group/Server names", () => {
@@ -118,5 +116,36 @@ describe("Ironwall React Frontend", () => {
 
     fireEvent.change(scopeSelect, { target: { value: "server" } });
     expect(screen.getByRole("option", { name: /web-01/i })).toBeInTheDocument();
+  });
+
+  it("renders Download nftables.conf link and curl + nft -c -f command box in PreviewPage", () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue({
+        ok: true,
+        text: async () =>
+          JSON.stringify({
+            server_id: 1,
+            server_name: "web-01",
+            rendered_conf: "flush ruleset\ntable inet filter {}\n",
+            diff_lines: [],
+            revisions: [],
+          }),
+      })
+    );
+
+    render(
+      <PreviewPage
+        servers={sampleServers}
+        selectedServerId={1}
+        onSelectServer={vi.fn()}
+        onRefresh={vi.fn()}
+        notify={vi.fn()}
+      />
+    );
+
+    const downloadLink = screen.getByRole("link", { name: /download nftables\.conf/i });
+    expect(downloadLink).toHaveAttribute("href", "/api/v1/admin/servers/1/download");
+    expect(screen.getByText(/sudo nft -c -f \/tmp\/nftables\.conf\.new/i)).toBeInTheDocument();
   });
 });

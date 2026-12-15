@@ -1,16 +1,14 @@
 use std::collections::HashMap;
 use std::env;
 use std::net::SocketAddr;
-use std::path::PathBuf;
 use std::sync::Arc;
 
 use axum::Router;
 use thiserror::Error;
 
-use crate::api::{build_router as build_api_router, AppState};
 use crate::auth::{AuthConfig, GoogleOidcConfig, OidcProvider, GOOGLE_ISSUER_URL};
 use crate::db::Repository;
-use crate::keys::KeyManager;
+use crate::pull_api::{build_pull_router, PullState};
 use crate::rollout::RolloutService;
 use crate::web::{build_web_router, WebState};
 
@@ -33,7 +31,6 @@ pub enum ServerConfigError {
 pub struct ServerConfig {
     pub bind_addr: SocketAddr,
     pub database_url: String,
-    pub key_path: PathBuf,
     pub auth: AuthConfig,
     pub google_oidc: Option<GoogleOidcConfig>,
 }
@@ -92,13 +89,6 @@ impl ServerConfig {
             .unwrap_or("sqlite://ironwall.db")
             .to_string();
 
-        let key_path = PathBuf::from(
-            map.get("IRONWALL_KEY_PATH")
-                .map(|s| s.trim())
-                .filter(|s| !s.is_empty())
-                .unwrap_or("/var/lib/ironwall-server/signing.key"),
-        );
-
         let allowed_admin_emails = parse_csv(map.get("IRONWALL_ALLOWED_ADMIN_EMAILS"));
         let allowed_hosted_domains = parse_csv(map.get("IRONWALL_ALLOWED_HOSTED_DOMAINS"));
         let password_auth_enabled = parse_bool(map, "IRONWALL_PASSWORD_AUTH_ENABLED", true)?;
@@ -139,7 +129,6 @@ impl ServerConfig {
         Ok(Self {
             bind_addr,
             database_url,
-            key_path,
             auth: AuthConfig {
                 allowed_admin_emails,
                 allowed_hosted_domains,
@@ -151,19 +140,15 @@ impl ServerConfig {
     }
 }
 
-/// Combines the Agent API router (`/api/v1/agent/*`) and Admin Web UI router into a single Axum app.
+/// Combines the Manual Pull API (`/api/v1/pull/nftables.conf`), health/OIDC routes,
+/// and Admin JSON API (`/api/v1/admin/*`) into a single Axum app.
 pub fn build_combined_router(
     repo: Repository,
-    keys: Arc<KeyManager>,
     rollout: RolloutService,
     auth_config: AuthConfig,
     oidc: Option<Arc<dyn OidcProvider>>,
 ) -> Router {
-    let api_router = build_api_router(AppState::new(
-        repo.clone(),
-        Arc::clone(&keys),
-        rollout.clone(),
-    ));
-    let web_router = build_web_router(WebState::new(repo, keys, rollout, auth_config, oidc));
-    api_router.merge(web_router)
+    let pull_router = build_pull_router(PullState::new(repo.clone()));
+    let web_router = build_web_router(WebState::new(repo, rollout, auth_config, oidc));
+    pull_router.merge(web_router)
 }

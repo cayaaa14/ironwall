@@ -3,7 +3,6 @@ mod models;
 mod revisions;
 mod servers;
 mod sets;
-mod telemetry;
 
 use std::str::FromStr;
 

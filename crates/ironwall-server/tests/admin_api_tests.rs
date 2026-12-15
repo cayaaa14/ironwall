@@ -2,18 +2,13 @@
 
 mod common;
 
-use std::sync::Arc;
-
 use axum::body::Body;
 use axum::http::{header, Method, Request, StatusCode};
-use ed25519_dalek::SigningKey;
 use http_body_util::BodyExt;
 use ironwall_server::app::build_combined_router;
 use ironwall_server::auth::{create_admin_user, AuthConfig};
-use ironwall_server::db::{NewGroup, NewSecurityEvent, NewTelemetrySnapshot, Repository};
-use ironwall_server::keys::KeyManager;
+use ironwall_server::db::{NewGroup, Repository};
 use ironwall_server::rollout::RolloutService;
-use ironwall_shared::models::KernelEventKind;
 use serde_json::{json, Value};
 use tower::ServiceExt;
 
@@ -23,17 +18,8 @@ async fn setup_app() -> (Repository, axum::Router) {
     create_admin_user(&repo, "admin@example.com", "AdminPass!2026")
         .await
         .unwrap();
-    let keys = Arc::new(KeyManager::from_signing_key(SigningKey::from_bytes(
-        &[42u8; 32],
-    )));
-    let rollout = RolloutService::new(repo.clone(), Arc::clone(&keys));
-    let app = build_combined_router(
-        repo.clone(),
-        keys,
-        rollout,
-        AuthConfig::default_for_tests(),
-        None,
-    );
+    let rollout = RolloutService::new(repo.clone());
+    let app = build_combined_router(repo.clone(), rollout, AuthConfig::default_for_tests(), None);
     (repo, app)
 }
 
@@ -199,7 +185,7 @@ async fn admin_api_enforces_session_auth_csrf_and_login_logout() {
 }
 
 #[tokio::test]
-async fn admin_api_servers_groups_sets_preview_rollout_runtime_and_audit_flow() {
+async fn admin_api_servers_groups_sets_preview_publish_download_rollback_and_audit_flow() {
     let (repo, app) = setup_app().await;
     let (cookie, csrf) = login_json(&app).await;
 
@@ -231,10 +217,9 @@ async fn admin_api_servers_groups_sets_preview_rollout_runtime_and_audit_flow() 
     assert_eq!(reg.status(), StatusCode::CREATED);
     let reg_json = read_json(reg).await;
     let server_id = reg_json["server_id"].as_i64().unwrap();
-    let token1 = reg_json["agent_token"].as_str().unwrap().to_string();
+    let token1 = reg_json["server_token"].as_str().unwrap().to_string();
     assert!(token1.starts_with("iw_"));
-    assert!(reg_json["verifying_key_hex"].as_str().unwrap().len() == 64);
-    assert!(reg_json["config_toml"].as_str().unwrap().contains(&token1));
+    assert!(reg_json["pull_command"].as_str().unwrap().contains(&token1));
 
     // 2. Rotate server token
     let rot = app
@@ -252,7 +237,7 @@ async fn admin_api_servers_groups_sets_preview_rollout_runtime_and_audit_flow() 
         .unwrap();
     assert_eq!(rot.status(), StatusCode::OK);
     let rot_json = read_json(rot).await;
-    let token2 = rot_json["agent_token"].as_str().unwrap().to_string();
+    let token2 = rot_json["server_token"].as_str().unwrap().to_string();
     assert_ne!(token1, token2);
 
     // 3. List servers & groups & set-catalog
@@ -347,24 +332,22 @@ async fn admin_api_servers_groups_sets_preview_rollout_runtime_and_audit_flow() 
     .await;
     assert_eq!(sets_list["entries"].as_array().unwrap().len(), 1);
 
-    // 5. Canary rollout -> revision 1, then preview, then deploy-all, then rollback
-    let canary = app
+    // 5. Publish server -> revision 1, delete entry, publish-all -> revision 2, preview, rollback -> revision 3
+    let pub_one = app
         .clone()
         .oneshot(
             Request::builder()
                 .method(Method::POST)
-                .uri("/api/v1/admin/rollout/canary")
+                .uri(format!("/api/v1/admin/servers/{server_id}/publish"))
                 .header(header::COOKIE, &cookie)
                 .header("X-CSRF-Token", &csrf)
-                .header(header::CONTENT_TYPE, "application/json")
-                .body(Body::from(json!({ "server_id": server_id }).to_string()))
+                .body(Body::empty())
                 .unwrap(),
         )
         .await
         .unwrap();
-    assert_eq!(canary.status(), StatusCode::OK);
+    assert_eq!(pub_one.status(), StatusCode::OK);
 
-    // Delete set entry & deploy-all -> revision 2
     let del_set = app
         .clone()
         .oneshot(
@@ -380,12 +363,12 @@ async fn admin_api_servers_groups_sets_preview_rollout_runtime_and_audit_flow() 
         .unwrap();
     assert_eq!(del_set.status(), StatusCode::OK);
 
-    let deploy_all = app
+    let pub_all = app
         .clone()
         .oneshot(
             Request::builder()
                 .method(Method::POST)
-                .uri("/api/v1/admin/rollout/deploy-all")
+                .uri("/api/v1/admin/publish-all")
                 .header(header::COOKIE, &cookie)
                 .header("X-CSRF-Token", &csrf)
                 .body(Body::empty())
@@ -393,7 +376,7 @@ async fn admin_api_servers_groups_sets_preview_rollout_runtime_and_audit_flow() 
         )
         .await
         .unwrap();
-    assert_eq!(deploy_all.status(), StatusCode::OK);
+    assert_eq!(pub_all.status(), StatusCode::OK);
 
     let preview = read_json(
         app.clone()
@@ -432,82 +415,7 @@ async fn admin_api_servers_groups_sets_preview_rollout_runtime_and_audit_flow() 
     let rb_json = read_json(rollback).await;
     assert_eq!(rb_json["new_revision"], 3);
 
-    // 6. Runtime telemetry, unban & 1-click promote
-    repo.insert_telemetry_snapshot(NewTelemetrySnapshot {
-        server_id,
-        active_revision: 3,
-        banned_ips_json: json!(["198.51.100.99"]).to_string(),
-        banned_ipv6_json: "[]".to_string(),
-        knock_allowed_ips_json: json!(["203.0.113.5"]).to_string(),
-        knock_allowed_ipv6_json: "[]".to_string(),
-        reported_at: 1_765_800_000,
-    })
-    .await
-    .unwrap();
-    repo.insert_security_event(NewSecurityEvent {
-        server_id,
-        kind: KernelEventKind::InternalDeny,
-        source_ip: "10.20.30.40".to_string(),
-        dest_port: Some(5432),
-        observed_at: 1_765_800_010,
-        raw_line: Some("nft-internal-deny: SRC=10.20.30.40 DPT=5432".to_string()),
-    })
-    .await
-    .unwrap();
-
-    let rt = read_json(
-        app.clone()
-            .oneshot(
-                Request::builder()
-                    .uri(format!("/api/v1/admin/servers/{server_id}/runtime"))
-                    .header(header::COOKIE, &cookie)
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap(),
-    )
-    .await;
-    assert_eq!(rt["banned_ips"][0], "198.51.100.99");
-    assert_eq!(rt["security_events"][0]["source_ip"], "10.20.30.40");
-
-    let unban = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method(Method::POST)
-                .uri(format!("/api/v1/admin/servers/{server_id}/runtime/unban"))
-                .header(header::COOKIE, &cookie)
-                .header("X-CSRF-Token", &csrf)
-                .header(header::CONTENT_TYPE, "application/json")
-                .body(Body::from(
-                    json!({ "set_name": "banned_ips", "ip": "198.51.100.99" }).to_string(),
-                ))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(unban.status(), StatusCode::OK);
-
-    let promote = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method(Method::POST)
-                .uri(format!("/api/v1/admin/servers/{server_id}/runtime/promote"))
-                .header(header::COOKIE, &cookie)
-                .header("X-CSRF-Token", &csrf)
-                .header(header::CONTENT_TYPE, "application/json")
-                .body(Body::from(
-                    json!({ "ip": "10.20.30.40", "label": "App worker" }).to_string(),
-                ))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(promote.status(), StatusCode::OK);
-
-    // 7. Audit logs contain our recorded actions
+    // 6. Audit logs contain our recorded actions
     let audit = read_json(
         app.oneshot(
             Request::builder()
@@ -521,8 +429,8 @@ async fn admin_api_servers_groups_sets_preview_rollout_runtime_and_audit_flow() 
     )
     .await;
     let logs = audit["logs"].as_array().unwrap();
-    assert!(logs.len() >= 6);
-    assert!(logs
-        .iter()
-        .any(|l| l["action"] == "promote_internal_client"));
+    assert!(logs.len() >= 5);
+    assert!(logs.iter().any(|l| l["action"] == "publish_revision"));
+    assert!(logs.iter().any(|l| l["action"] == "publish_all"));
+    assert!(logs.iter().any(|l| l["action"] == "rollback_revision"));
 }

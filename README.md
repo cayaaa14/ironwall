@@ -1,16 +1,15 @@
 # Ironwall
 
-Manajer firewall `nftables` multi-server berbasis Rust (Control Plane + Pull Agent) dengan baseline template `nftables.conf` satu file (`inet` family untuk IPv4 + IPv6) untuk Linux server.
+Control Plane generator konfigurasi `nftables` multi-server berbasis Rust + React (Config Generator & Manual Pull Mode) dengan baseline template `nftables.conf` satu file (`inet` family untuk IPv4 + IPv6) untuk Linux server — tanpa daemon agent di server target.
 
-> Roadmap implementasi aplikasi web & pull agent tersedia di [GitHub Issues](https://github.com/wardix/ironwall/issues/7).
+> Roadmap implementasi tersedia di [GitHub Issues](https://github.com/wardix/ironwall/issues).
 
 ## Arsitektur & Isi Direktori
 
-- `crates/ironwall-shared` — Domain models, validasi anti-injeksi IP/CIDR/port, dan penandatanganan/verifikasi Ed25519 + SHA-256.
-- `crates/ironwall-server` — Control Plane (SQLite + SQLx, 3-layer set inheritance resolver, MiniJinja `nftables.conf` generator, Agent API `/api/v1/agent/*`, Admin JSON API `/api/v1/admin/*`, Hybrid Admin Auth Google OIDC + Argon2id, dan fallback Askama Web UI).
-- `crates/ironwall-agent` — Pull Agent (Ed25519 signature verification, anti-downgrade, `nft -c -f` validation, atomic apply, dead-man's switch rollback, dan telemetri `journalctl` / `nft -j`).
+- `crates/ironwall-shared` — Domain models (`SetName`, `SetDelta`), validasi anti-injeksi IP/CIDR/port, dan helper checksum SHA-256.
+- `crates/ironwall-server` — Control Plane (SQLite + SQLx, 3-layer set inheritance resolver `Global -> Group -> Server`, MiniJinja `nftables.conf` generator, Manual Pull API `GET /api/v1/pull/nftables.conf`, Admin JSON API `/api/v1/admin/*`, dan Hybrid Admin Auth Google OIDC + Argon2id).
 - `frontend/` — Decoupled static React + Vite + TypeScript + Tailwind CSS Admin UI (dibangun dengan Bun) yang disajikan same-origin oleh Caddy/Nginx (`/var/www/ironwall-ui`) tanpa CORS.
-- `deploy/` — Unit systemd hardened (`ironwall-agent.service`, `ironwall-server.service`), contoh reverse proxy HTTPS (`Caddyfile`, `nginx-ironwall.conf`), script onboarding (`install-agent.sh`), dan harness uji netfilter (`e2e-verify.sh`).
+- `deploy/` — Unit systemd hardened (`ironwall-server.service`), contoh reverse proxy HTTPS (`Caddyfile`, `nginx-ironwall.conf`), dan harness uji netfilter (`e2e-verify.sh`).
 - `nftables.conf` — Baseline template utama ruleset `nftables` (`table inet filter`).
 - `AGENTS.md` — Pedoman pengembangan & protokol wajib TDD (Red → Green → Refactor).
 
@@ -24,7 +23,6 @@ Manajer firewall `nftables` multi-server berbasis Rust (Control Plane + Pull Age
 | :--- | :--- | :--- |
 | `IRONWALL_BIND_ADDR` | `127.0.0.1:8080` | Alamat bind HTTP internal (dibalik reverse proxy TLS) |
 | `IRONWALL_DATABASE_URL` | `sqlite://ironwall.db` | Lokasi database SQLite Control Plane |
-| `IRONWALL_KEY_PATH` | `/var/lib/ironwall-server/signing.key` | Path private key Ed25519 (otomatis dibuat mode `0600`) |
 | `IRONWALL_ALLOWED_ADMIN_EMAILS` | *(kosong)* | Daftar email admin (dipisah koma) untuk allowlist Google SSO |
 | `IRONWALL_ALLOWED_HOSTED_DOMAINS` | *(kosong)* | Daftar domain Google Workspace (`hd`) yang diizinkan |
 | `IRONWALL_PASSWORD_AUTH_ENABLED` | `true` | Aktifkan/nonaktifkan fallback login password Argon2id (`true`/`false`) |
@@ -76,19 +74,28 @@ Untuk pengembangan lokal, jalankan `ironwall-server` di `127.0.0.1:8080` dan `bu
 - **Caddy**: `deploy/proxy/Caddyfile`
 - **Nginx**: `deploy/proxy/nginx-ironwall.conf`
 
-## Registrasi Node & Instalasi Pull Agent (`ironwall-agent`)
+## Alur Kerja Config Generator & Manual Pull
 
-1. Login ke Web UI Control Plane, buka **Fleet → Register Server**, masukkan `name` dan `hostname`.
-2. Klik **Copy config.toml** (berisi `agent_token` satu kali pakai dan `verifying_key_hex`) dan simpan ke file konfigurasi target server.
-3. Jalankan script onboarding di target server Linux:
+Tidak ada daemon tambahan yang perlu dipasang di server Linux target.
+
+1. Login ke Web UI Control Plane, buka **Fleet → Register Server**, masukkan `name` dan `hostname`, lalu simpan one-time **Server Pull Token**.
+2. Kelola daftar IP/CIDR dan port di **Sets & Rules** (3-layer inheritance: Global → Group → Server).
+3. Buka **Preview & Download** untuk memeriksa diff `nftables.conf`, klik **Publish Revision** (atau **Publish All** di Fleet) untuk membekukan revisi beserta checksum SHA-256.
+4. Terapkan konfigurasi ke server Linux target dengan salah satu cara berikut:
+   - **Direct Download**: Klik **Download `nftables.conf`** di halaman Preview & Download, salin ke server target, lalu validasi dengan `sudo nft -c -f`.
+   - **Manual Pull via `curl`** (menggunakan header `Authorization: Bearer <SERVER_TOKEN>`):
 
 ```bash
-sudo ./deploy/scripts/install-agent.sh /path/to/ironwall-agent /path/to/config.toml
-sudo systemctl start ironwall-agent.service
-sudo systemctl status ironwall-agent.service
+curl -fsSL -H "Authorization: Bearer <SERVER_TOKEN>" \
+  https://ironwall.example.internal/api/v1/pull/nftables.conf \
+  -o /tmp/nftables.conf.new && \
+sudo nft -c -f /tmp/nftables.conf.new && \
+sudo cp /etc/nftables.conf /etc/nftables.conf.bak && \
+sudo mv /tmp/nftables.conf.new /etc/nftables.conf && \
+sudo nft -f /etc/nftables.conf
 ```
 
-Unit `deploy/systemd/ironwall-agent.service` menjalankan agent sebagai user non-root `ironwall` dengan `CapabilityBoundingSet=CAP_NET_ADMIN`, `AmbientCapabilities=CAP_NET_ADMIN`, `NoNewPrivileges=yes`, `ProtectSystem=strict`, dan grup `systemd-journal` untuk membaca log kernel.
+Endpoint `GET /api/v1/pull/nftables.conf` mengembalikan `text/plain` lengkap dengan header `X-Ironwall-Revision` dan `X-Ironwall-SHA256` untuk verifikasi integritas.
 
 Untuk verifikasi end-to-end pada VM/container dengan netfilter aktif:
 

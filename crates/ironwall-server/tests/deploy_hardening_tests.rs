@@ -39,7 +39,7 @@ fn ci_workflow_enforces_fmt_clippy_tests_and_guardrails() {
 }
 
 #[test]
-fn release_workflow_builds_musl_static_binaries_and_publishes_github_release() {
+fn release_workflow_builds_server_musl_binary_and_ui_bundle_without_agent() {
     let release = read_repo_file(".github/workflows/release.yml");
     assert!(
         release.contains("x86_64-unknown-linux-musl"),
@@ -50,42 +50,20 @@ fn release_workflow_builds_musl_static_binaries_and_publishes_github_release() {
         "release.yml must target aarch64-unknown-linux-musl"
     );
     assert!(
-        release.contains("ironwall-agent"),
-        "release.yml must build ironwall-agent"
-    );
-    assert!(
         release.contains("ironwall-server"),
         "release.yml must build ironwall-server"
     );
     assert!(
+        release.contains("ironwall-ui.tar.gz"),
+        "release.yml must package ironwall-ui.tar.gz"
+    );
+    assert!(
+        !release.contains("ironwall-agent"),
+        "release.yml must not reference removed ironwall-agent"
+    );
+    assert!(
         release.contains("softprops/action-gh-release"),
         "release.yml must publish GitHub Release on v* tags"
-    );
-}
-
-#[test]
-fn systemd_agent_unit_enforces_non_root_cap_net_admin_and_var_lib_write_only() {
-    let unit = read_repo_file("deploy/systemd/ironwall-agent.service");
-    let required = [
-        "User=ironwall",
-        "SupplementaryGroups=systemd-journal",
-        "CapabilityBoundingSet=CAP_NET_ADMIN",
-        "AmbientCapabilities=CAP_NET_ADMIN",
-        "NoNewPrivileges=yes",
-        "ProtectSystem=strict",
-        "ProtectHome=yes",
-        "PrivateTmp=yes",
-        "ReadWritePaths=/var/lib/ironwall-agent",
-    ];
-    for directive in required {
-        assert!(
-            unit.contains(directive),
-            "ironwall-agent.service missing hardening directive: {directive}"
-        );
-    }
-    assert!(
-        !unit.contains("ReadWritePaths=/etc/nftables.conf"),
-        "agent unit must not attempt atomic .tmp writes inside read-only /etc"
     );
 }
 
@@ -110,11 +88,7 @@ fn systemd_server_unit_and_reverse_proxies_bind_localhost_and_restrict_mgmt_netw
 #[test]
 fn deployment_and_guardrail_scripts_exist_pass_syntax_and_cover_e2e_checks() {
     let root = repo_root();
-    let scripts = [
-        "scripts/ci-guardrails.sh",
-        "deploy/scripts/install-agent.sh",
-        "deploy/scripts/e2e-verify.sh",
-    ];
+    let scripts = ["scripts/ci-guardrails.sh", "deploy/scripts/e2e-verify.sh"];
     for rel in scripts {
         let content = read_repo_file(rel);
         assert!(
@@ -134,17 +108,9 @@ fn deployment_and_guardrail_scripts_exist_pass_syntax_and_cover_e2e_checks() {
         assert!(status.success(), "bash -n syntax check failed for {rel}");
     }
 
-    let install = read_repo_file("deploy/scripts/install-agent.sh");
-    assert!(install.contains("ironwall-agent.service"));
-    assert!(install.contains("systemd-journal"));
-    assert!(install.contains(r#"include "/var/lib/ironwall-agent/nftables.conf""#));
-
     let e2e = read_repo_file("deploy/scripts/e2e-verify.sh");
     assert!(e2e.contains("nft -c -f"));
     assert!(e2e.contains("rollback"));
-    assert!(e2e.contains("nft-internal-deny:"));
-    assert!(e2e.contains("trap"));
-    assert!(e2e.contains("knock"));
 
     // Run CI guardrails against the live repository
     let guard_out = Command::new("bash")

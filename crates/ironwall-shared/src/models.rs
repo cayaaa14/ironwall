@@ -138,21 +138,12 @@ impl FromStr for SetName {
     }
 }
 
-/// Strategy used by `ironwall-agent` to apply a configuration revision.
+/// Strategy recorded on a configuration revision.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ApplyMode {
     FullReload,
     SetDelta,
-}
-
-/// Lightweight manifest returned by `GET /api/v1/agent/manifest`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AgentManifest {
-    pub revision: u64,
-    pub config_sha256: String,
-    pub apply_mode: ApplyMode,
-    pub issued_at: i64,
 }
 
 /// Incremental element additions/removals for a single `nftables` named set.
@@ -161,65 +152,4 @@ pub struct SetDelta {
     pub set_name: SetName,
     pub add: Vec<String>,
     pub remove: Vec<String>,
-}
-
-/// Signed configuration bundle returned by `GET /api/v1/agent/bundle`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SignedConfigBundle {
-    pub revision: u64,
-    pub config_sha256: String,
-    pub apply_mode: ApplyMode,
-    pub nftables_conf: Option<String>,
-    pub deltas: Vec<SetDelta>,
-    pub issued_at: i64,
-    pub signature_hex: String,
-}
-
-/// Outcome reported by `ironwall-agent` after applying a revision.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ConfirmStatus {
-    Applied,
-    RolledBack,
-    Failed,
-}
-
-/// Confirmation payload sent to `POST /api/v1/agent/confirm`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AgentConfirmRequest {
-    pub revision: u64,
-    pub config_sha256: String,
-    pub status: ConfirmStatus,
-    pub error_message: Option<String>,
-}
-
-/// Kernel log event category emitted by Ironwall's `nftables` ruleset.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum KernelEventKind {
-    KnockOk,
-    InternalDeny,
-    TrapBan,
-}
-
-/// Structured kernel audit event parsed from `journalctl`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct KernelEvent {
-    pub kind: KernelEventKind,
-    pub source_ip: String,
-    pub dest_port: Option<u16>,
-    pub observed_at: i64,
-    pub raw_line: Option<String>,
-}
-
-/// Periodic telemetry snapshot sent to `POST /api/v1/agent/telemetry`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AgentTelemetryReport {
-    pub active_revision: u64,
-    pub banned_ips: Vec<String>,
-    pub banned_ipv6: Vec<String>,
-    pub knock_allowed_ips: Vec<String>,
-    pub knock_allowed_ipv6: Vec<String>,
-    pub kernel_events: Vec<KernelEvent>,
-    pub reported_at: i64,
 }

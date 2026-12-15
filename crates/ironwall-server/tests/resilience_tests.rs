@@ -11,20 +11,17 @@ use axum::extract::State;
 use axum::http::{header, Method, Request, StatusCode};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use ed25519_dalek::SigningKey;
 use http_body_util::BodyExt;
 use ironwall_server::app::build_combined_router;
 use ironwall_server::auth::{
     create_admin_user, AuthConfig, GoogleOidcConfig, GoogleOidcProvider, OidcProvider,
 };
-use ironwall_server::db::{NewSecurityEvent, NewTelemetrySnapshot, Repository};
-use ironwall_server::keys::KeyManager;
+use ironwall_server::db::Repository;
 use ironwall_server::rollout::RolloutService;
 use ironwall_server::web::{build_web_router, WebState};
-use ironwall_shared::models::KernelEventKind;
 use jsonwebtoken::{encode, Algorithm, EncodingKey, Header};
 use serde::Serialize;
-use serde_json::json;
+use serde_json::{json, Value};
 use tempfile::tempdir;
 use tokio::net::TcpListener;
 use tower::ServiceExt;
@@ -175,13 +172,9 @@ async fn sqlite_session_persists_across_router_restarts() {
     create_admin_user(&repo1, "admin@example.com", "Pass!12345")
         .await
         .unwrap();
-    let keys1 = Arc::new(KeyManager::from_signing_key(SigningKey::from_bytes(
-        &[55u8; 32],
-    )));
-    let rollout1 = RolloutService::new(repo1.clone(), Arc::clone(&keys1));
+    let rollout1 = RolloutService::new(repo1.clone());
     let app1 = build_web_router(WebState::new(
         repo1,
-        keys1,
         rollout1,
         AuthConfig::default_for_tests(),
         None,
@@ -191,47 +184,43 @@ async fn sqlite_session_persists_across_router_restarts() {
         .oneshot(
             Request::builder()
                 .method(Method::POST)
-                .uri("/auth/password")
-                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .uri("/api/v1/admin/login")
+                .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(
-                    "email=admin%40example.com&password=Pass%2112345",
+                    json!({"email": "admin@example.com", "password": "Pass!12345"}).to_string(),
                 ))
                 .unwrap(),
         )
         .await
         .unwrap();
-    assert_eq!(login_res.status(), StatusCode::SEE_OTHER);
+    assert_eq!(login_res.status(), StatusCode::OK);
     let cookie = common::extract_cookie(&login_res);
 
     // Simulate full process restart: new Repository & new Router
     let repo2 = Repository::connect(&db_url).await.unwrap();
-    let keys2 = Arc::new(KeyManager::from_signing_key(SigningKey::from_bytes(
-        &[55u8; 32],
-    )));
-    let rollout2 = RolloutService::new(repo2.clone(), Arc::clone(&keys2));
+    let rollout2 = RolloutService::new(repo2.clone());
     let app2 = build_web_router(WebState::new(
         repo2,
-        keys2,
         rollout2,
         AuthConfig::default_for_tests(),
         None,
     ));
 
-    let dash = app2
+    let servers_res = app2
         .oneshot(
             Request::builder()
-                .uri("/")
+                .uri("/api/v1/admin/servers")
                 .header(header::COOKIE, &cookie)
                 .body(Body::empty())
                 .unwrap(),
         )
         .await
         .unwrap();
-    assert_eq!(dash.status(), StatusCode::OK);
+    assert_eq!(servers_res.status(), StatusCode::OK);
 }
 
 #[tokio::test]
-async fn login_rate_limiter_token_rotation_healthz_wal_and_pruning() {
+async fn login_rate_limiter_token_rotation_healthz_and_wal() {
     let dir = tempdir().unwrap();
     let db_url = format!("sqlite://{}", dir.path().join("resilience.db").display());
 
@@ -248,17 +237,8 @@ async fn login_rate_limiter_token_rotation_healthz_wal_and_pruning() {
         .unwrap();
     assert_eq!(journal_mode.0.to_ascii_lowercase(), "wal");
 
-    let keys = Arc::new(KeyManager::from_signing_key(SigningKey::from_bytes(
-        &[66u8; 32],
-    )));
-    let rollout = RolloutService::new(repo.clone(), Arc::clone(&keys));
-    let app = build_combined_router(
-        repo.clone(),
-        keys,
-        rollout,
-        AuthConfig::default_for_tests(),
-        None,
-    );
+    let rollout = RolloutService::new(repo.clone());
+    let app = build_combined_router(repo.clone(), rollout, AuthConfig::default_for_tests(), None);
 
     // 2. GET /healthz returns 200 OK
     let hz = app
@@ -273,7 +253,7 @@ async fn login_rate_limiter_token_rotation_healthz_wal_and_pruning() {
         .unwrap();
     assert_eq!(hz.status(), StatusCode::OK);
 
-    // 3. Rate limit on /auth/password per IP -> 429 after excessive failures
+    // 3. Rate limit on /api/v1/admin/login per IP -> 429 after excessive failures
     let mut got_429 = false;
     for _ in 0..15 {
         let res = app
@@ -281,10 +261,12 @@ async fn login_rate_limiter_token_rotation_healthz_wal_and_pruning() {
             .oneshot(
                 Request::builder()
                     .method(Method::POST)
-                    .uri("/auth/password")
+                    .uri("/api/v1/admin/login")
                     .header("x-forwarded-for", "198.51.100.99")
-                    .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
-                    .body(Body::from("email=admin%40example.com&password=wrong"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({"email": "admin@example.com", "password": "wrong"}).to_string(),
+                    ))
                     .unwrap(),
             )
             .await
@@ -302,79 +284,62 @@ async fn login_rate_limiter_token_rotation_healthz_wal_and_pruning() {
         .oneshot(
             Request::builder()
                 .method(Method::POST)
-                .uri("/auth/password")
+                .uri("/api/v1/admin/login")
                 .header("x-forwarded-for", "203.0.113.10")
-                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(
-                    "email=admin%40example.com&password=Pass%2112345",
+                    json!({"email": "admin@example.com", "password": "Pass!12345"}).to_string(),
                 ))
                 .unwrap(),
         )
         .await
         .unwrap();
-    assert_eq!(login_res.status(), StatusCode::SEE_OTHER);
+    assert_eq!(login_res.status(), StatusCode::OK);
     let cookie = common::extract_cookie(&login_res);
+    let login_json: Value =
+        serde_json::from_slice(&login_res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let csrf = login_json["csrf_token"].as_str().unwrap().to_string();
 
-    let dash = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .uri("/")
-                .header(header::COOKIE, &cookie)
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    let dash_html = String::from_utf8(
-        dash.into_body()
-            .collect()
-            .await
-            .unwrap()
-            .to_bytes()
-            .to_vec(),
-    )
-    .unwrap();
-    let csrf = common::extract_csrf_from_html(&dash_html);
-
-    // 4. Register server & rotate agent_token
+    // 4. Register server & rotate server_token
     let reg = app
         .clone()
         .oneshot(
             Request::builder()
                 .method(Method::POST)
-                .uri("/servers")
+                .uri("/api/v1/admin/servers")
                 .header(header::COOKIE, &cookie)
-                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
-                .body(Body::from(format!(
-                    "_csrf={csrf}&name=edge-01&hostname=edge-01.internal"
-                )))
+                .header("X-CSRF-Token", &csrf)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({"name": "edge-01", "hostname": "edge-01.internal"}).to_string(),
+                ))
                 .unwrap(),
         )
         .await
         .unwrap();
-    let reg_html =
-        String::from_utf8(reg.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap();
-    let old_token = common::extract_agent_token(&reg_html);
-    let srv_id = repo.list_servers().await.unwrap()[0].id;
+    assert_eq!(reg.status(), StatusCode::CREATED);
+    let reg_json: Value =
+        serde_json::from_slice(&reg.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let old_token = reg_json["server_token"].as_str().unwrap().to_string();
+    let srv_id = reg_json["server_id"].as_i64().unwrap();
 
     let rot = app
         .clone()
         .oneshot(
             Request::builder()
                 .method(Method::POST)
-                .uri(format!("/servers/{srv_id}/rotate-token"))
+                .uri(format!("/api/v1/admin/servers/{srv_id}/rotate-token"))
                 .header(header::COOKIE, &cookie)
-                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
-                .body(Body::from(format!("_csrf={csrf}")))
+                .header("X-CSRF-Token", &csrf)
+                .body(Body::empty())
                 .unwrap(),
         )
         .await
         .unwrap();
     assert_eq!(rot.status(), StatusCode::OK);
-    let rot_html =
-        String::from_utf8(rot.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap();
-    let new_token = common::extract_agent_token(&rot_html);
+    let rot_json: Value =
+        serde_json::from_slice(&rot.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let new_token = rot_json["server_token"].as_str().unwrap().to_string();
     assert_ne!(old_token, new_token);
 
     // Old token must be rejected with 401
@@ -382,7 +347,7 @@ async fn login_rate_limiter_token_rotation_healthz_wal_and_pruning() {
         .clone()
         .oneshot(
             Request::builder()
-                .uri("/api/v1/agent/manifest")
+                .uri("/api/v1/pull/nftables.conf")
                 .header(header::AUTHORIZATION, format!("Bearer {old_token}"))
                 .body(Body::empty())
                 .unwrap(),
@@ -391,11 +356,11 @@ async fn login_rate_limiter_token_rotation_healthz_wal_and_pruning() {
         .unwrap();
     assert_eq!(old_res.status(), StatusCode::UNAUTHORIZED);
 
-    // New token passes auth (404 because no revision staged yet, NOT 401)
+    // New token passes auth (404 because no revision published yet, NOT 401)
     let new_res = app
         .oneshot(
             Request::builder()
-                .uri("/api/v1/agent/manifest")
+                .uri("/api/v1/pull/nftables.conf")
                 .header(header::AUTHORIZATION, format!("Bearer {new_token}"))
                 .body(Body::empty())
                 .unwrap(),
@@ -403,41 +368,4 @@ async fn login_rate_limiter_token_rotation_healthz_wal_and_pruning() {
         .await
         .unwrap();
     assert_eq!(new_res.status(), StatusCode::NOT_FOUND);
-
-    // 5. Pruning old telemetry_snapshots & security_events
-    let now = 1_765_700_000i64;
-    let old_ts = now - (40 * 86_400);
-    let recent_ts = now - (2 * 86_400);
-
-    for ts in [old_ts, recent_ts] {
-        repo.insert_telemetry_snapshot(NewTelemetrySnapshot {
-            server_id: srv_id,
-            active_revision: 1,
-            banned_ips_json: "[]".to_string(),
-            banned_ipv6_json: "[]".to_string(),
-            knock_allowed_ips_json: "[]".to_string(),
-            knock_allowed_ipv6_json: "[]".to_string(),
-            reported_at: ts,
-        })
-        .await
-        .unwrap();
-        repo.insert_security_event(NewSecurityEvent {
-            server_id: srv_id,
-            kind: KernelEventKind::InternalDeny,
-            source_ip: "10.0.0.5".to_string(),
-            dest_port: Some(5432),
-            observed_at: ts,
-            raw_line: None,
-        })
-        .await
-        .unwrap();
-    }
-
-    let (pruned_snaps, pruned_events) = repo.prune_telemetry_and_events(30, now).await.unwrap();
-    assert_eq!(pruned_snaps, 1);
-    assert_eq!(pruned_events, 1);
-    assert_eq!(
-        repo.list_security_events(srv_id, 10).await.unwrap().len(),
-        1
-    );
 }
