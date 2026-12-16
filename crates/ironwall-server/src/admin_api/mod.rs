@@ -2,6 +2,7 @@ mod audit;
 mod auth;
 mod servers;
 mod sets;
+mod users;
 
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -58,18 +59,35 @@ impl IntoResponse for ApiError {
     }
 }
 
-pub(super) async fn require_admin_json(session: &Session) -> Result<String, ApiError> {
+pub(super) async fn is_admin_email_authorized(
+    state: &WebState,
+    email: &str,
+) -> Result<bool, ApiError> {
+    if state.repo.get_admin_user_by_email(email).await?.is_some() {
+        return Ok(true);
+    }
+    Ok(state.auth_config.is_bootstrap_admin_email(email))
+}
+
+pub(super) async fn require_admin_json(
+    state: &WebState,
+    session: &Session,
+) -> Result<String, ApiError> {
     let email = session
         .get::<String>(SESSION_ADMIN_EMAIL)
         .await
         .ok()
-        .flatten();
-    match email {
-        Some(addr) if !addr.is_empty() => Ok(addr),
-        _ => Err(ApiError::Unauthorized(
+        .flatten()
+        .filter(|addr| !addr.is_empty())
+        .ok_or_else(|| ApiError::Unauthorized("authentication required".to_string()))?;
+
+    if !is_admin_email_authorized(state, &email).await? {
+        return Err(ApiError::Unauthorized(
             "authentication required".to_string(),
-        )),
+        ));
     }
+
+    Ok(email)
 }
 
 pub(super) async fn ensure_csrf_token_json(session: &Session) -> Result<String, ApiError> {
@@ -156,4 +174,12 @@ pub fn routes() -> Router<WebState> {
         )
         .route("/api/v1/admin/sets/{id}", delete(sets::delete_set_entry))
         .route("/api/v1/admin/audit-logs", get(audit::list_audit_logs))
+        .route(
+            "/api/v1/admin/users",
+            get(users::list_users).post(users::create_user),
+        )
+        .route(
+            "/api/v1/admin/users/{id}",
+            patch(users::update_user).delete(users::delete_user),
+        )
 }

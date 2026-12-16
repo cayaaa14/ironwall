@@ -1,4 +1,5 @@
 import type {
+  AdminUserItem,
   AuditLogItem,
   GroupItem,
   MeResponse,
@@ -159,4 +160,23 @@ export const api = {
     request<{ logs: AuditLogItem[] }>(
       `/api/v1/admin/audit-logs?limit=${limit}`
     ),
+  listAdminUsers: () =>
+    request<{ users: AdminUserItem[] }>("/api/v1/admin/users"),
+  createAdminUser: (payload: { email: string; password?: string | null }) =>
+    request<{ user: AdminUserItem }>("/api/v1/admin/users", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  updateAdminUser: (
+    userId: number,
+    payload: { is_active?: boolean; password?: string }
+  ) =>
+    request<{ user: AdminUserItem }>(`/api/v1/admin/users/${userId}`, {
+      method: "PATCH",
+      body: JSON.stringify(payload),
+    }),
+  deleteAdminUser: (userId: number) =>
+    request<{ deleted: boolean; id: number }>(`/api/v1/admin/users/${userId}`, {
+      method: "DELETE",
+    }),
 };

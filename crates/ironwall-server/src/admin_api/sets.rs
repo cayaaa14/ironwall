@@ -80,8 +80,11 @@ pub(super) struct DeleteSetEntryResponse {
     id: i64,
 }
 
-pub(super) async fn set_catalog(session: Session) -> Result<Json<SetCatalogResponse>, ApiError> {
-    require_admin_json(&session).await?;
+pub(super) async fn set_catalog(
+    State(state): State<WebState>,
+    session: Session,
+) -> Result<Json<SetCatalogResponse>, ApiError> {
+    require_admin_json(&state, &session).await?;
     Ok(Json(SetCatalogResponse {
         sets: vec![
             SetCatalogItem {
@@ -172,7 +175,7 @@ pub(super) async fn list_sets(
     State(state): State<WebState>,
     session: Session,
 ) -> Result<Json<SetsResponse>, ApiError> {
-    require_admin_json(&session).await?;
+    require_admin_json(&state, &session).await?;
     let rows = state.repo.list_all_set_entries().await?;
     Ok(Json(SetsResponse {
         entries: rows.into_iter().map(SetEntryItem::from).collect(),
@@ -185,7 +188,7 @@ pub(super) async fn create_set_entry(
     headers: HeaderMap,
     Json(req): Json<CreateSetEntryRequest>,
 ) -> Result<(StatusCode, Json<CreateSetEntryResponse>), ApiError> {
-    let admin_email = require_admin_json(&session).await?;
+    let admin_email = require_admin_json(&state, &session).await?;
     verify_csrf_header(&session, &headers).await?;
 
     let scope = req.scope.trim();
@@ -262,7 +265,7 @@ pub(super) async fn delete_set_entry(
     headers: HeaderMap,
     Path(entry_id): Path<i64>,
 ) -> Result<Json<DeleteSetEntryResponse>, ApiError> {
-    let admin_email = require_admin_json(&session).await?;
+    let admin_email = require_admin_json(&state, &session).await?;
     verify_csrf_header(&session, &headers).await?;
 
     let deleted = state.repo.delete_set_entry(entry_id).await?;

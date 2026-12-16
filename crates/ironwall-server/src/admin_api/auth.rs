@@ -10,7 +10,8 @@ use crate::web::rate_limit::client_ip_key;
 use crate::web::WebState;
 
 use super::{
-    ensure_csrf_token_json, require_admin_json, verify_csrf_header, ApiError, SESSION_ADMIN_EMAIL,
+    ensure_csrf_token_json, is_admin_email_authorized, require_admin_json, verify_csrf_header,
+    ApiError, SESSION_ADMIN_EMAIL,
 };
 
 #[derive(Serialize)]
@@ -44,12 +45,17 @@ pub(super) async fn me(
     State(state): State<WebState>,
     session: Session,
 ) -> Result<Json<MeResponse>, ApiError> {
-    let email = session
+    let session_email = session
         .get::<String>(SESSION_ADMIN_EMAIL)
         .await
         .ok()
         .flatten()
         .filter(|e| !e.is_empty());
+
+    let email = match session_email {
+        Some(addr) if is_admin_email_authorized(&state, &addr).await? => Some(addr),
+        _ => None,
+    };
 
     let (authenticated, csrf_token) = if email.is_some() {
         let token = ensure_csrf_token_json(&session).await?;
@@ -133,10 +139,11 @@ pub(super) async fn login(
 }
 
 pub(super) async fn logout(
+    State(state): State<WebState>,
     session: Session,
     headers: HeaderMap,
 ) -> Result<Json<LogoutResponse>, ApiError> {
-    require_admin_json(&session).await?;
+    require_admin_json(&state, &session).await?;
     verify_csrf_header(&session, &headers).await?;
     let _ = session.flush().await;
     Ok(Json(LogoutResponse { ok: true }))

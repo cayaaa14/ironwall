@@ -270,7 +270,7 @@ pub(super) async fn list_servers(
     State(state): State<WebState>,
     session: Session,
 ) -> Result<Json<ServersResponse>, ApiError> {
-    require_admin_json(&session).await?;
+    require_admin_json(&state, &session).await?;
     let rows = state.repo.list_servers().await?;
     let group_map = state.repo.list_server_group_map().await?;
     Ok(Json(ServersResponse {
@@ -290,7 +290,7 @@ pub(super) async fn register_server(
     headers: HeaderMap,
     Json(req): Json<RegisterServerRequest>,
 ) -> Result<(StatusCode, Json<ServerCredentialsResponse>), ApiError> {
-    let admin_email = require_admin_json(&session).await?;
+    let admin_email = require_admin_json(&state, &session).await?;
     verify_csrf_header(&session, &headers).await?;
 
     let name = req.name.trim();
@@ -381,7 +381,7 @@ pub(super) async fn update_server_settings(
     Path(server_id): Path<i64>,
     Json(req): Json<UpdateServerSettingsRequest>,
 ) -> Result<Json<UpdateServerSettingsResponse>, ApiError> {
-    let admin_email = require_admin_json(&session).await?;
+    let admin_email = require_admin_json(&state, &session).await?;
     verify_csrf_header(&session, &headers).await?;
     validate_server_settings(
         req.ssh_port,
@@ -459,7 +459,7 @@ pub(super) async fn clone_server(
     Path(source_server_id): Path<i64>,
     Json(req): Json<CloneServerRequest>,
 ) -> Result<(StatusCode, Json<ServerCredentialsResponse>), ApiError> {
-    let admin_email = require_admin_json(&session).await?;
+    let admin_email = require_admin_json(&state, &session).await?;
     verify_csrf_header(&session, &headers).await?;
 
     let name = req.name.trim();
@@ -520,7 +520,7 @@ pub(super) async fn rotate_server_token(
     headers: HeaderMap,
     Path(server_id): Path<i64>,
 ) -> Result<Json<ServerCredentialsResponse>, ApiError> {
-    let admin_email = require_admin_json(&session).await?;
+    let admin_email = require_admin_json(&state, &session).await?;
     verify_csrf_header(&session, &headers).await?;
 
     let server = state
@@ -568,7 +568,7 @@ pub(super) async fn list_groups(
     State(state): State<WebState>,
     session: Session,
 ) -> Result<Json<GroupsResponse>, ApiError> {
-    require_admin_json(&session).await?;
+    require_admin_json(&state, &session).await?;
     let rows = state.repo.list_groups().await?;
     Ok(Json(GroupsResponse {
         groups: rows
@@ -589,7 +589,7 @@ pub(super) async fn create_group(
     headers: HeaderMap,
     Json(req): Json<CreateGroupRequest>,
 ) -> Result<(StatusCode, Json<CreateGroupResponse>), ApiError> {
-    let admin_email = require_admin_json(&session).await?;
+    let admin_email = require_admin_json(&state, &session).await?;
     verify_csrf_header(&session, &headers).await?;
 
     let name = req.name.trim();
@@ -650,7 +650,7 @@ pub(super) async fn delete_group(
     headers: HeaderMap,
     Path(group_id): Path<i64>,
 ) -> Result<Json<DeleteGroupResponse>, ApiError> {
-    let admin_email = require_admin_json(&session).await?;
+    let admin_email = require_admin_json(&state, &session).await?;
     verify_csrf_header(&session, &headers).await?;
 
     let deleted = state.repo.delete_group(group_id).await?;
@@ -680,7 +680,7 @@ pub(super) async fn preview_server(
     session: Session,
     Path(server_id): Path<i64>,
 ) -> Result<Json<PreviewResponse>, ApiError> {
-    require_admin_json(&session).await?;
+    require_admin_json(&state, &session).await?;
     let server = state
         .repo
         .get_server(server_id)
@@ -720,7 +720,7 @@ pub(super) async fn download_server_config(
     session: Session,
     Path(server_id): Path<i64>,
 ) -> Result<Response, ApiError> {
-    require_admin_json(&session).await?;
+    require_admin_json(&state, &session).await?;
     let server = state
         .repo
         .get_server(server_id)
@@ -773,7 +773,7 @@ pub(super) async fn publish_server(
     headers: HeaderMap,
     Path(server_id): Path<i64>,
 ) -> Result<Json<PublishServerResponse>, ApiError> {
-    let admin_email = require_admin_json(&session).await?;
+    let admin_email = require_admin_json(&state, &session).await?;
     verify_csrf_header(&session, &headers).await?;
 
     let created = state
@@ -814,7 +814,7 @@ pub(super) async fn publish_all(
     session: Session,
     headers: HeaderMap,
 ) -> Result<Json<PublishAllResponse>, ApiError> {
-    let admin_email = require_admin_json(&session).await?;
+    let admin_email = require_admin_json(&state, &session).await?;
     verify_csrf_header(&session, &headers).await?;
 
     let servers = state.repo.list_servers().await?;
@@ -849,7 +849,7 @@ pub(super) async fn rollback_server(
     Path(server_id): Path<i64>,
     Json(req): Json<RollbackRequest>,
 ) -> Result<Json<RollbackResponse>, ApiError> {
-    let admin_email = require_admin_json(&session).await?;
+    let admin_email = require_admin_json(&state, &session).await?;
     verify_csrf_header(&session, &headers).await?;
 
     let created = state

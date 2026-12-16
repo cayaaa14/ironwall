@@ -33,7 +33,7 @@ pub(super) async fn list_audit_logs(
     session: Session,
     Query(query): Query<AuditQuery>,
 ) -> Result<Json<AuditLogsResponse>, ApiError> {
-    require_admin_json(&session).await?;
+    require_admin_json(&state, &session).await?;
     let limit = query.limit.unwrap_or(100).clamp(1, 500);
     let rows = state.repo.list_audit_logs(limit).await?;
     Ok(Json(AuditLogsResponse {

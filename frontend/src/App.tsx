@@ -5,6 +5,7 @@ import {
   Layers,
   FileDiff,
   ScrollText,
+  Users,
   LogOut,
 } from "lucide-react";
 import { api, setCsrfToken } from "./api";
@@ -13,6 +14,7 @@ import { LoginPage } from "./pages/LoginPage";
 import { DashboardPage } from "./pages/DashboardPage";
 import { SetsPage } from "./pages/SetsPage";
 import { PreviewPage } from "./pages/PreviewPage";
+import { AdminsPage } from "./pages/AdminsPage";
 import { AuditPage } from "./pages/AuditPage";
 import type {
   GroupItem,
@@ -23,12 +25,14 @@ import type {
   ToastMessage,
 } from "./types";
 
-type Tab = "dashboard" | "sets" | "preview" | "audit";
+type Tab = "dashboard" | "sets" | "preview" | "admins" | "audit";
 
 export function App() {
   const [me, setMe] = useState<MeResponse | null>(null);
   const [loadingAuth, setLoadingAuth] = useState(true);
-  const [tab, setTab] = useState<Tab>("dashboard");
+  const [tab, setTab] = useState<Tab>(() =>
+    window.location.pathname === "/admins" ? "admins" : "dashboard"
+  );
   const [selectedServerId, setSelectedServerId] = useState<number | null>(null);
 
   const [servers, setServers] = useState<ServerItem[]>([]);
@@ -119,6 +123,7 @@ export function App() {
     { id: "dashboard", label: "Fleet", icon: Server },
     { id: "sets", label: "Sets & Rules", icon: Layers },
     { id: "preview", label: "Preview & Download", icon: FileDiff },
+    { id: "admins", label: "Admins", icon: Users },
     { id: "audit", label: "Audit Logs", icon: ScrollText },
   ];
 
@@ -198,6 +203,9 @@ export function App() {
             onRefresh={loadCoreData}
             notify={notify}
           />
+        )}
+        {tab === "admins" && (
+          <AdminsPage currentUserEmail={me.email} notify={notify} />
         )}
         {tab === "audit" && <AuditPage notify={notify} />}
       </main>
