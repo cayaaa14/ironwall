@@ -82,6 +82,8 @@ export interface PreviewResponse {
   rendered_conf: string;
   diff_lines: string[];
   revisions: RevisionItem[];
+  has_unpublished_changes: boolean;
+  published_revision: number | null;
 }
 
 export interface AuditLogItem {

@@ -136,8 +136,10 @@ export const api = {
     }),
   getPreview: (serverId: number) =>
     request<PreviewResponse>(`/api/v1/admin/servers/${serverId}/preview`),
-  downloadConfigUrl: (serverId: number) =>
-    `/api/v1/admin/servers/${serverId}/download`,
+  downloadConfigUrl: (serverId: number, source?: "published" | "draft") =>
+    source === "draft"
+      ? `/api/v1/admin/servers/${serverId}/download?source=draft`
+      : `/api/v1/admin/servers/${serverId}/download`,
   publishServer: (serverId: number) =>
     request<{ server_id: number; revision: number; config_sha256: string }>(
       `/api/v1/admin/servers/${serverId}/publish`,
