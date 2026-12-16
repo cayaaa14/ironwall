@@ -1468,3 +1468,204 @@ async fn admin_api_users_crud_anti_lockout_immediate_revocation_and_audit_flow()
     assert!(logs.iter().any(|l| l["action"] == "update_admin_user"));
     assert!(logs.iter().any(|l| l["action"] == "delete_admin_user"));
 }
+
+#[tokio::test]
+async fn admin_api_preview_unpublished_indicator_and_download_source_modes() {
+    let (_repo, app) = setup_app().await;
+    let (cookie, csrf) = login_json(&app).await;
+
+    // 1. Register server
+    let reg = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/admin/servers")
+                .header(header::COOKIE, &cookie)
+                .header("X-CSRF-Token", &csrf)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({ "name": "preview-01", "hostname": "preview-01.internal" }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(reg.status(), StatusCode::CREATED);
+    let server_id = read_json(reg).await["server_id"].as_i64().unwrap();
+
+    // 2. Before first publish: has_unpublished_changes = true, published_revision = null
+    let preview_initial = read_json(
+        app.clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/api/v1/admin/servers/{server_id}/preview"))
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(preview_initial["has_unpublished_changes"], true);
+    assert!(preview_initial["published_revision"].is_null());
+
+    // 3. Publish revision 1 -> has_unpublished_changes = false, published_revision = 1
+    let pub1 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/api/v1/admin/servers/{server_id}/publish"))
+                .header(header::COOKIE, &cookie)
+                .header("X-CSRF-Token", &csrf)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(pub1.status(), StatusCode::OK);
+
+    let preview_after_pub1 = read_json(
+        app.clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/api/v1/admin/servers/{server_id}/preview"))
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(preview_after_pub1["has_unpublished_changes"], false);
+    assert_eq!(preview_after_pub1["published_revision"], 1);
+
+    // 4. Add a set entry without publishing -> has_unpublished_changes = true, published_revision = 1
+    let add_set = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/admin/sets")
+                .header(header::COOKIE, &cookie)
+                .header("X-CSRF-Token", &csrf)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "scope": "global",
+                        "scope_id": null,
+                        "set_name": "staff",
+                        "value": "203.0.113.55",
+                        "action": "include",
+                        "label": "New Admin IP"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(add_set.status(), StatusCode::CREATED);
+
+    let preview_dirty = read_json(
+        app.clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/api/v1/admin/servers/{server_id}/preview"))
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(preview_dirty["has_unpublished_changes"], true);
+    assert_eq!(preview_dirty["published_revision"], 1);
+    assert!(preview_dirty["rendered_conf"]
+        .as_str()
+        .unwrap()
+        .contains("203.0.113.55"));
+
+    // 5. Default download (published) returns rev 1 without 203.0.113.55 & X-Ironwall-Source: published
+    let dl_pub = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/v1/admin/servers/{server_id}/download"))
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(dl_pub.status(), StatusCode::OK);
+    assert_eq!(
+        dl_pub.headers().get("x-ironwall-source").unwrap(),
+        "published"
+    );
+    assert_eq!(dl_pub.headers().get("x-ironwall-revision").unwrap(), "1");
+    assert!(dl_pub.headers().get("x-ironwall-sha256").is_some());
+    let dl_pub_body = String::from_utf8(
+        dl_pub
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(!dl_pub_body.contains("203.0.113.55"));
+
+    // 6. ?source=draft returns live rendered config WITH 203.0.113.55 & X-Ironwall-Source: draft
+    let dl_draft = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!(
+                    "/api/v1/admin/servers/{server_id}/download?source=draft"
+                ))
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(dl_draft.status(), StatusCode::OK);
+    assert_eq!(
+        dl_draft.headers().get("x-ironwall-source").unwrap(),
+        "draft"
+    );
+    assert!(dl_draft.headers().get("x-ironwall-revision").is_none());
+    assert!(dl_draft.headers().get("x-ironwall-sha256").is_some());
+    let dl_draft_body = String::from_utf8(
+        dl_draft
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(dl_draft_body.contains("203.0.113.55"));
+
+    // 7. Invalid source query -> 422
+    let dl_bad = app
+        .oneshot(
+            Request::builder()
+                .uri(format!(
+                    "/api/v1/admin/servers/{server_id}/download?source=invalid"
+                ))
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(dl_bad.status(), StatusCode::UNPROCESSABLE_ENTITY);
+}

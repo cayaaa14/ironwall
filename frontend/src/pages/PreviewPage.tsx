@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { Copy, Check, RotateCcw, Download, Send, Terminal } from "lucide-react";
+import { AlertTriangle, Copy, Check, RotateCcw, Download, Send, Terminal } from "lucide-react";
 import { api } from "../api";
 import { ConfirmModal } from "../components/ConfirmModal";
 import type { PreviewResponse, ServerItem } from "../types";
@@ -25,6 +25,7 @@ export function PreviewPage({
   const [copiedConf, setCopiedConf] = useState(false);
   const [copiedCmd, setCopiedCmd] = useState(false);
   const [publishing, setPublishing] = useState(false);
+  const [publishingAndDownloading, setPublishingAndDownloading] = useState(false);
   const [rollbackRev, setRollbackRev] = useState<number | null>(null);
   const [rollingBack, setRollingBack] = useState(false);
 
@@ -96,6 +97,26 @@ sudo nft -f /etc/nftables.conf`;
     }
   }
 
+  async function handlePublishAndDownload() {
+    if (activeId === null) return;
+    setPublishingAndDownloading(true);
+    try {
+      const res = await api.publishServer(activeId);
+      notify("success", `Published revision ${res.revision}. Starting download...`);
+      await Promise.all([loadPreview(activeId), onRefresh()]);
+      const link = document.createElement("a");
+      link.href = api.downloadConfigUrl(activeId);
+      link.setAttribute("download", "");
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+    } catch (err) {
+      notify("error", err instanceof Error ? err.message : "Publish & download failed");
+    } finally {
+      setPublishingAndDownloading(false);
+    }
+  }
+
   async function handleRollback() {
     if (activeId === null || rollbackRev === null) return;
     setRollingBack(true);
@@ -146,27 +167,88 @@ sudo nft -f /etc/nftables.conf`;
           </select>
           {activeId !== null && (
             <>
-              <button
-                type="button"
-                disabled={publishing}
-                onClick={handlePublish}
-                className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3.5 py-2 text-sm font-semibold text-white hover:bg-indigo-500 disabled:opacity-50"
-              >
-                <Send className="h-4 w-4" />
-                {publishing ? "Publishing..." : "Publish Revision"}
-              </button>
-              <a
-                href={api.downloadConfigUrl(activeId)}
-                download
-                className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-500/40 bg-emerald-600/20 px-3.5 py-2 text-sm font-medium text-emerald-200 hover:bg-emerald-600/30"
-              >
-                <Download className="h-4 w-4" />
-                Download nftables.conf
-              </a>
+              {preview?.has_unpublished_changes ? (
+                <>
+                  <button
+                    type="button"
+                    disabled={publishing || publishingAndDownloading}
+                    onClick={handlePublishAndDownload}
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3.5 py-2 text-sm font-semibold text-white hover:bg-indigo-500 disabled:opacity-50"
+                  >
+                    <Download className="h-4 w-4" />
+                    {publishingAndDownloading ? "Publishing..." : "Publish & Download"}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={publishing || publishingAndDownloading}
+                    onClick={handlePublish}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-indigo-500/40 bg-indigo-600/20 px-3.5 py-2 text-sm font-medium text-indigo-200 hover:bg-indigo-600/30 disabled:opacity-50"
+                  >
+                    <Send className="h-4 w-4" />
+                    {publishing ? "Publishing..." : "Publish Revision"}
+                  </button>
+                  {preview.published_revision !== null ? (
+                    <a
+                      href={api.downloadConfigUrl(activeId)}
+                      download
+                      className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-800 px-3.5 py-2 text-sm font-medium text-slate-200 hover:bg-slate-700"
+                    >
+                      <Download className="h-4 w-4" />
+                      Download Published Rev #{preview.published_revision}
+                    </a>
+                  ) : (
+                    <a
+                      href={api.downloadConfigUrl(activeId, "draft")}
+                      download
+                      className="inline-flex items-center gap-1.5 rounded-lg border border-amber-500/40 bg-amber-500/10 px-3.5 py-2 text-sm font-medium text-amber-200 hover:bg-amber-500/20"
+                    >
+                      <Download className="h-4 w-4" />
+                      Download Draft
+                    </a>
+                  )}
+                </>
+              ) : (
+                <>
+                  <button
+                    type="button"
+                    disabled={publishing}
+                    onClick={handlePublish}
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3.5 py-2 text-sm font-semibold text-white hover:bg-indigo-500 disabled:opacity-50"
+                  >
+                    <Send className="h-4 w-4" />
+                    {publishing ? "Publishing..." : "Publish Revision"}
+                  </button>
+                  <a
+                    href={api.downloadConfigUrl(activeId)}
+                    download
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-500/40 bg-emerald-600/20 px-3.5 py-2 text-sm font-medium text-emerald-200 hover:bg-emerald-600/30"
+                  >
+                    <Download className="h-4 w-4" />
+                    Download nftables.conf
+                  </a>
+                </>
+              )}
             </>
           )}
         </div>
       </div>
+
+      {preview?.has_unpublished_changes && (
+        <div
+          role="alert"
+          className="flex flex-wrap items-start gap-3 rounded-xl border border-amber-500/40 bg-amber-500/10 p-4 text-sm text-amber-200"
+        >
+          <AlertTriangle className="mt-0.5 h-5 w-5 shrink-0 text-amber-400" />
+          <div className="space-y-1">
+            <div className="font-semibold text-amber-100">Unpublished changes</div>
+            <p className="text-xs text-amber-200/90">
+              {preview.published_revision !== null
+                ? `Your latest Sets or Settings edits have not been published yet. Direct download and curl pull will still serve Rev #${preview.published_revision} until you publish.`
+                : "This server has not been published yet. Click Publish & Download to freeze Revision #1 before pulling via curl."}
+            </p>
+          </div>
+        </div>
+      )}
 
       {/* Copyable curl + nft -c -f + backup + apply box */}
       <div className="rounded-xl border border-slate-800 bg-slate-900/70 p-4">

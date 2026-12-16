@@ -133,6 +133,8 @@ describe("Ironwall React Frontend", () => {
             rendered_conf: "flush ruleset\ntable inet filter {}\n",
             diff_lines: [],
             revisions: [],
+            has_unpublished_changes: false,
+            published_revision: 1,
           }),
       })
     );
@@ -424,6 +426,75 @@ describe("Ironwall React Frontend", () => {
         "/api/v1/admin/users/2",
         expect.objectContaining({ method: "DELETE" })
       );
+    });
+  });
+
+  it("shows Unpublished changes banner, Publish & Download, and Download Published Rev #N in PreviewPage", async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce({
+        ok: true,
+        text: async () =>
+          JSON.stringify({
+            server_id: 1,
+            server_name: "web-01",
+            rendered_conf: "flush ruleset\ntable inet filter {}\n",
+            diff_lines: ["+ 203.0.113.55"],
+            revisions: [],
+            has_unpublished_changes: true,
+            published_revision: 1,
+          }),
+      })
+      .mockResolvedValueOnce({
+        ok: true,
+        text: async () =>
+          JSON.stringify({
+            server_id: 1,
+            revision: 2,
+            config_sha256: "abc123",
+          }),
+      })
+      .mockResolvedValueOnce({
+        ok: true,
+        text: async () =>
+          JSON.stringify({
+            server_id: 1,
+            server_name: "web-01",
+            rendered_conf: "flush ruleset\ntable inet filter {}\n",
+            diff_lines: [],
+            revisions: [],
+            has_unpublished_changes: false,
+            published_revision: 2,
+          }),
+      });
+    vi.stubGlobal("fetch", fetchMock);
+    const onRefresh = vi.fn().mockResolvedValue(undefined);
+
+    render(
+      <PreviewPage
+        servers={sampleServers}
+        selectedServerId={1}
+        onSelectServer={vi.fn()}
+        onRefresh={onRefresh}
+        notify={vi.fn()}
+      />
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText("Unpublished changes")).toBeInTheDocument();
+    });
+    expect(
+      screen.getByRole("link", { name: /download published rev #1/i })
+    ).toHaveAttribute("href", "/api/v1/admin/servers/1/download");
+
+    fireEvent.click(screen.getByRole("button", { name: /publish & download/i }));
+
+    await waitFor(() => {
+      expect(fetchMock).toHaveBeenCalledWith(
+        "/api/v1/admin/servers/1/publish",
+        expect.objectContaining({ method: "POST" })
+      );
+      expect(onRefresh).toHaveBeenCalled();
     });
   });
 });

@@ -1,4 +1,4 @@
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::{header, HeaderMap, HeaderName, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
@@ -224,6 +224,13 @@ pub(super) struct PreviewResponse {
     rendered_conf: String,
     diff_lines: Vec<String>,
     revisions: Vec<RevisionItem>,
+    has_unpublished_changes: bool,
+    published_revision: Option<i64>,
+}
+
+#[derive(Deserialize)]
+pub(super) struct DownloadQuery {
+    source: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -693,6 +700,14 @@ pub(super) async fn preview_server(
         .await
         .map_err(|_| ApiError::Internal("preview failed".to_string()))?;
 
+    let live_sha = sha256_hex(preview.rendered_conf.as_bytes());
+    let latest = state.repo.latest_config_revision(server_id).await?;
+    let published_revision = latest.as_ref().map(|r| r.revision);
+    let has_unpublished_changes = match latest.as_ref() {
+        Some(rev) => rev.config_sha256 != live_sha,
+        None => true,
+    };
+
     let revisions = state
         .repo
         .list_config_revisions(server_id)
@@ -712,6 +727,8 @@ pub(super) async fn preview_server(
         rendered_conf: preview.rendered_conf,
         diff_lines: preview.diff_lines,
         revisions,
+        has_unpublished_changes,
+        published_revision,
     }))
 }
 
@@ -719,6 +736,7 @@ pub(super) async fn download_server_config(
     State(state): State<WebState>,
     session: Session,
     Path(server_id): Path<i64>,
+    Query(query): Query<DownloadQuery>,
 ) -> Result<Response, ApiError> {
     require_admin_json(&state, &session).await?;
     let server = state
@@ -727,20 +745,39 @@ pub(super) async fn download_server_config(
         .await?
         .ok_or_else(|| ApiError::NotFound("server not found".to_string()))?;
 
-    let latest = state.repo.latest_config_revision(server_id).await?;
-    let (conf, rev_num, sha) = match latest.and_then(|r| {
-        r.nftables_conf
-            .map(|c| (c, Some(r.revision), r.config_sha256))
-    }) {
-        Some(found) => found,
-        None => {
+    let source = query.source.as_deref().unwrap_or("published");
+    let (conf, rev_num, sha, source_header) = match source {
+        "published" => {
+            let latest = state.repo.latest_config_revision(server_id).await?;
+            match latest.and_then(|r| {
+                r.nftables_conf
+                    .map(|c| (c, Some(r.revision), r.config_sha256, "published"))
+            }) {
+                Some(found) => found,
+                None => {
+                    let preview = state
+                        .rollout
+                        .preview_server_config(server_id)
+                        .await
+                        .map_err(|_| ApiError::Internal("render failed".to_string()))?;
+                    let digest = sha256_hex(preview.rendered_conf.as_bytes());
+                    (preview.rendered_conf, None, digest, "draft")
+                }
+            }
+        }
+        "draft" => {
             let preview = state
                 .rollout
                 .preview_server_config(server_id)
                 .await
                 .map_err(|_| ApiError::Internal("render failed".to_string()))?;
             let digest = sha256_hex(preview.rendered_conf.as_bytes());
-            (preview.rendered_conf, None, digest)
+            (preview.rendered_conf, None, digest, "draft")
+        }
+        _ => {
+            return Err(ApiError::Unprocessable(
+                "source query must be 'published' or 'draft'".to_string(),
+            ));
         }
     };
 
@@ -751,6 +788,10 @@ pub(super) async fn download_server_config(
     resp_headers.insert(
         header::CONTENT_TYPE,
         HeaderValue::from_static("text/plain; charset=utf-8"),
+    );
+    resp_headers.insert(
+        HeaderName::from_static("x-ironwall-source"),
+        HeaderValue::from_static(source_header),
     );
     if let Ok(val) = HeaderValue::from_str(&disposition) {
         resp_headers.insert(header::CONTENT_DISPOSITION, val);
