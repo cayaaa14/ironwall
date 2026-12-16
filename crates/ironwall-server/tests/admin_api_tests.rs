@@ -434,3 +434,268 @@ async fn admin_api_servers_groups_sets_preview_publish_download_rollback_and_aud
     assert!(logs.iter().any(|l| l["action"] == "publish_all"));
     assert!(logs.iter().any(|l| l["action"] == "rollback_revision"));
 }
+
+#[tokio::test]
+async fn admin_api_server_settings_update_validation_preview_audit_and_default_knock_port() {
+    let (_repo, app) = setup_app().await;
+    let (cookie, csrf) = login_json(&app).await;
+
+    // 1. Register server without custom ports -> default ssh_knock_port must be 2222
+    let reg = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/admin/servers")
+                .header(header::COOKIE, &cookie)
+                .header("X-CSRF-Token", &csrf)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({ "name": "edge-02", "hostname": "edge-02.internal" }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(reg.status(), StatusCode::CREATED);
+    let server_id = read_json(reg).await["server_id"].as_i64().unwrap();
+
+    let list_before = read_json(
+        app.clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/admin/servers")
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+    )
+    .await;
+    let srv_before = &list_before["servers"][0];
+    assert_eq!(srv_before["ssh_port"], 22);
+    assert_eq!(srv_before["ssh_knock_port"], 2222);
+    assert_eq!(srv_before["snmp_port"], 161);
+    assert_eq!(srv_before["enable_port_knock"], true);
+    assert_eq!(srv_before["enable_trap_ban"], true);
+    assert_eq!(srv_before["enable_public_udp"], false);
+
+    // 2. PATCH without auth -> 401
+    let unauth_patch = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PATCH)
+                .uri(format!("/api/v1/admin/servers/{server_id}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "ssh_port": 2202,
+                        "ssh_knock_port": 2222,
+                        "snmp_port": 1161,
+                        "enable_port_knock": true,
+                        "enable_trap_ban": false,
+                        "enable_public_udp": true
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(unauth_patch.status(), StatusCode::UNAUTHORIZED);
+
+    // 3. PATCH without CSRF -> 403
+    let no_csrf_patch = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PATCH)
+                .uri(format!("/api/v1/admin/servers/{server_id}"))
+                .header(header::COOKIE, &cookie)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "ssh_port": 2202,
+                        "ssh_knock_port": 2222,
+                        "snmp_port": 1161,
+                        "enable_port_knock": true,
+                        "enable_trap_ban": false,
+                        "enable_public_udp": true
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(no_csrf_patch.status(), StatusCode::FORBIDDEN);
+
+    // 4. Validation: reject port 0 with 422
+    for invalid_payload in [
+        json!({
+            "ssh_port": 0,
+            "ssh_knock_port": 2222,
+            "snmp_port": 161,
+            "enable_port_knock": true,
+            "enable_trap_ban": true,
+            "enable_public_udp": false
+        }),
+        json!({
+            "ssh_port": 22,
+            "ssh_knock_port": 0,
+            "snmp_port": 161,
+            "enable_port_knock": true,
+            "enable_trap_ban": true,
+            "enable_public_udp": false
+        }),
+        json!({
+            "ssh_port": 22,
+            "ssh_knock_port": 2222,
+            "snmp_port": 0,
+            "enable_port_knock": true,
+            "enable_trap_ban": true,
+            "enable_public_udp": false
+        }),
+    ] {
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::PATCH)
+                    .uri(format!("/api/v1/admin/servers/{server_id}"))
+                    .header(header::COOKIE, &cookie)
+                    .header("X-CSRF-Token", &csrf)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(invalid_payload.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    }
+
+    // 5. Validation: reject ssh_port == ssh_knock_port when enable_port_knock is true -> 422
+    let same_port_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PATCH)
+                .uri(format!("/api/v1/admin/servers/{server_id}"))
+                .header(header::COOKIE, &cookie)
+                .header("X-CSRF-Token", &csrf)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "ssh_port": 2222,
+                        "ssh_knock_port": 2222,
+                        "snmp_port": 161,
+                        "enable_port_knock": true,
+                        "enable_trap_ban": true,
+                        "enable_public_udp": false
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(same_port_res.status(), StatusCode::UNPROCESSABLE_ENTITY);
+
+    // 6. Non-existent server -> 404
+    let not_found_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PATCH)
+                .uri("/api/v1/admin/servers/99999")
+                .header(header::COOKIE, &cookie)
+                .header("X-CSRF-Token", &csrf)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "ssh_port": 2202,
+                        "ssh_knock_port": 22220,
+                        "snmp_port": 1161,
+                        "enable_port_knock": true,
+                        "enable_trap_ban": false,
+                        "enable_public_udp": true
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(not_found_res.status(), StatusCode::NOT_FOUND);
+
+    // 7. Valid PATCH updates all ports and feature flags
+    let valid_patch = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PATCH)
+                .uri(format!("/api/v1/admin/servers/{server_id}"))
+                .header(header::COOKIE, &cookie)
+                .header("X-CSRF-Token", &csrf)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "ssh_port": 2202,
+                        "ssh_knock_port": 22220,
+                        "snmp_port": 1161,
+                        "enable_port_knock": true,
+                        "enable_trap_ban": false,
+                        "enable_public_udp": true
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(valid_patch.status(), StatusCode::OK);
+    let updated_json = read_json(valid_patch).await;
+    assert_eq!(updated_json["server"]["ssh_port"], 2202);
+    assert_eq!(updated_json["server"]["ssh_knock_port"], 22220);
+    assert_eq!(updated_json["server"]["snmp_port"], 1161);
+    assert_eq!(updated_json["server"]["enable_port_knock"], true);
+    assert_eq!(updated_json["server"]["enable_trap_ban"], false);
+    assert_eq!(updated_json["server"]["enable_public_udp"], true);
+
+    // 8. Preview immediately reflects updated ports and flags
+    let preview = read_json(
+        app.clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/api/v1/admin/servers/{server_id}/preview"))
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+    )
+    .await;
+    let conf = preview["rendered_conf"].as_str().unwrap();
+    assert!(conf.contains("define SSH_PORT = 2202"));
+    assert!(conf.contains("define SSH_KNOCK_PORT = 22220"));
+    assert!(conf.contains("define SNMP_PORT = 1161"));
+
+    // 9. Audit log records update_server_settings
+    let audit = read_json(
+        app.oneshot(
+            Request::builder()
+                .uri("/api/v1/admin/audit-logs?limit=20")
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap(),
+    )
+    .await;
+    let logs = audit["logs"].as_array().unwrap();
+    assert!(logs.iter().any(|l| l["action"] == "update_server_settings"));
+}

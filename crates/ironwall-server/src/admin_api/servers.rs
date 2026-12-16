@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use tower_sessions::Session;
 
 use crate::auth::generate_random_hex;
-use crate::db::{NewAuditLog, NewServer, ServerRecord};
+use crate::db::{NewAuditLog, NewServer, ServerRecord, ServerSettingsUpdate};
 use crate::keys::hash_server_token;
 use crate::web::WebState;
 
@@ -109,6 +109,41 @@ pub(super) struct RegisterServerRequest {
     enable_trap_ban: Option<bool>,
 }
 
+#[derive(Deserialize)]
+pub(super) struct UpdateServerSettingsRequest {
+    ssh_port: u16,
+    ssh_knock_port: u16,
+    snmp_port: u16,
+    enable_public_udp: bool,
+    enable_port_knock: bool,
+    enable_trap_ban: bool,
+}
+
+#[derive(Serialize)]
+pub(super) struct UpdateServerSettingsResponse {
+    server: ServerItem,
+}
+
+fn validate_server_settings(
+    ssh_port: u16,
+    ssh_knock_port: u16,
+    snmp_port: u16,
+    enable_port_knock: bool,
+) -> Result<(), ApiError> {
+    if ssh_port == 0 || ssh_knock_port == 0 || snmp_port == 0 {
+        return Err(ApiError::Unprocessable(
+            "ssh_port, ssh_knock_port, and snmp_port must be between 1 and 65535".to_string(),
+        ));
+    }
+    if enable_port_knock && ssh_port == ssh_knock_port {
+        return Err(ApiError::Unprocessable(
+            "ssh_port and ssh_knock_port must be different when port knocking is enabled"
+                .to_string(),
+        ));
+    }
+    Ok(())
+}
+
 #[derive(Serialize)]
 pub(super) struct ServerCredentialsResponse {
     server_id: i64,
@@ -201,6 +236,14 @@ pub(super) async fn register_server(
         ));
     }
 
+    let ssh_port = req.ssh_port.unwrap_or(22);
+    let ssh_knock_port = req.ssh_knock_port.unwrap_or(2222);
+    let snmp_port = req.snmp_port.unwrap_or(161);
+    let enable_public_udp = req.enable_public_udp.unwrap_or(false);
+    let enable_port_knock = req.enable_port_knock.unwrap_or(true);
+    let enable_trap_ban = req.enable_trap_ban.unwrap_or(true);
+    validate_server_settings(ssh_port, ssh_knock_port, snmp_port, enable_port_knock)?;
+
     let token_suffix = generate_random_hex(24)
         .map_err(|_| ApiError::Internal("token generation failed".to_string()))?;
     let raw_token = format!("iw_{token_suffix}");
@@ -212,12 +255,12 @@ pub(super) async fn register_server(
             name: name.to_string(),
             hostname: hostname.to_string(),
             agent_token_hash: token_hash,
-            ssh_port: req.ssh_port.unwrap_or(22),
-            ssh_knock_port: req.ssh_knock_port.unwrap_or(54321),
-            snmp_port: req.snmp_port.unwrap_or(161),
-            enable_public_udp: req.enable_public_udp.unwrap_or(false),
-            enable_port_knock: req.enable_port_knock.unwrap_or(true),
-            enable_trap_ban: req.enable_trap_ban.unwrap_or(true),
+            ssh_port,
+            ssh_knock_port,
+            snmp_port,
+            enable_public_udp,
+            enable_port_knock,
+            enable_trap_ban,
         })
         .await
         .map_err(|_| ApiError::Unprocessable("failed to create server".to_string()))?;
@@ -249,6 +292,63 @@ pub(super) async fn register_server(
             pull_command,
         }),
     ))
+}
+
+pub(super) async fn update_server_settings(
+    State(state): State<WebState>,
+    session: Session,
+    headers: HeaderMap,
+    Path(server_id): Path<i64>,
+    Json(req): Json<UpdateServerSettingsRequest>,
+) -> Result<Json<UpdateServerSettingsResponse>, ApiError> {
+    let admin_email = require_admin_json(&session).await?;
+    verify_csrf_header(&session, &headers).await?;
+    validate_server_settings(
+        req.ssh_port,
+        req.ssh_knock_port,
+        req.snmp_port,
+        req.enable_port_knock,
+    )?;
+
+    let updated = state
+        .repo
+        .update_server_settings(
+            server_id,
+            ServerSettingsUpdate {
+                ssh_port: req.ssh_port,
+                ssh_knock_port: req.ssh_knock_port,
+                snmp_port: req.snmp_port,
+                enable_public_udp: req.enable_public_udp,
+                enable_port_knock: req.enable_port_knock,
+                enable_trap_ban: req.enable_trap_ban,
+            },
+        )
+        .await?
+        .ok_or_else(|| ApiError::NotFound("server not found".to_string()))?;
+
+    let _ = state
+        .repo
+        .append_audit_log(NewAuditLog {
+            actor: admin_email,
+            action: "update_server_settings".to_string(),
+            target_type: "server".to_string(),
+            target_id: server_id.to_string(),
+            detail_json: serde_json::json!({
+                "name": updated.name,
+                "ssh_port": updated.ssh_port,
+                "ssh_knock_port": updated.ssh_knock_port,
+                "snmp_port": updated.snmp_port,
+                "enable_public_udp": updated.enable_public_udp,
+                "enable_port_knock": updated.enable_port_knock,
+                "enable_trap_ban": updated.enable_trap_ban,
+            })
+            .to_string(),
+        })
+        .await;
+
+    Ok(Json(UpdateServerSettingsResponse {
+        server: ServerItem::from(updated),
+    }))
 }
 
 pub(super) async fn rotate_server_token(

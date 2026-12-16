@@ -8,10 +8,11 @@ import {
   Upload,
   Eye,
   Send,
+  SlidersHorizontal,
 } from "lucide-react";
 import { api } from "../api";
 import { ConfirmModal } from "../components/ConfirmModal";
-import type { ServerCredentials, ServerItem } from "../types";
+import type { ServerCredentials, ServerItem, ServerSettingsPayload } from "../types";
 
 interface DashboardPageProps {
   servers: ServerItem[];
@@ -35,6 +36,138 @@ function formatLastPulled(ts: number | null): string {
   return new Date(ts * 1000).toLocaleString();
 }
 
+const DEFAULT_SERVER_SETTINGS: ServerSettingsPayload = {
+  ssh_port: 22,
+  ssh_knock_port: 2222,
+  snmp_port: 161,
+  enable_port_knock: true,
+  enable_trap_ban: true,
+  enable_public_udp: false,
+};
+
+function settingsFromServer(srv: ServerItem): ServerSettingsPayload {
+  return {
+    ssh_port: srv.ssh_port,
+    ssh_knock_port: srv.ssh_knock_port,
+    snmp_port: srv.snmp_port,
+    enable_port_knock: srv.enable_port_knock,
+    enable_trap_ban: srv.enable_trap_ban,
+    enable_public_udp: srv.enable_public_udp,
+  };
+}
+
+interface ServerSettingsFieldsProps {
+  idPrefix: string;
+  value: ServerSettingsPayload;
+  onChange: (next: ServerSettingsPayload) => void;
+}
+
+function ServerSettingsFields({ idPrefix, value, onChange }: ServerSettingsFieldsProps) {
+  return (
+    <div className="space-y-4">
+      <div className="grid grid-cols-3 gap-3">
+        <div>
+          <label
+            htmlFor={`${idPrefix}-ssh-port`}
+            className="mb-1 block text-xs font-medium text-slate-300"
+          >
+            SSH Port
+          </label>
+          <input
+            id={`${idPrefix}-ssh-port`}
+            type="number"
+            min={1}
+            max={65535}
+            required
+            value={value.ssh_port}
+            onChange={(e) =>
+              onChange({ ...value, ssh_port: Number(e.target.value) || 0 })
+            }
+            className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white focus:border-indigo-500 focus:outline-none"
+          />
+        </div>
+        <div>
+          <label
+            htmlFor={`${idPrefix}-knock-port`}
+            className="mb-1 block text-xs font-medium text-slate-300"
+          >
+            SSH Knock Port
+          </label>
+          <input
+            id={`${idPrefix}-knock-port`}
+            type="number"
+            min={1}
+            max={65535}
+            required
+            value={value.ssh_knock_port}
+            onChange={(e) =>
+              onChange({ ...value, ssh_knock_port: Number(e.target.value) || 0 })
+            }
+            className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white focus:border-indigo-500 focus:outline-none"
+          />
+        </div>
+        <div>
+          <label
+            htmlFor={`${idPrefix}-snmp-port`}
+            className="mb-1 block text-xs font-medium text-slate-300"
+          >
+            SNMP Port
+          </label>
+          <input
+            id={`${idPrefix}-snmp-port`}
+            type="number"
+            min={1}
+            max={65535}
+            required
+            value={value.snmp_port}
+            onChange={(e) =>
+              onChange({ ...value, snmp_port: Number(e.target.value) || 0 })
+            }
+            className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white focus:border-indigo-500 focus:outline-none"
+          />
+        </div>
+      </div>
+
+      <div className="space-y-2 rounded-lg border border-slate-800 bg-slate-950/60 p-3">
+        <div className="text-xs font-medium text-slate-300">Feature Flags</div>
+        <label className="flex items-center justify-between gap-2 text-xs text-slate-200 cursor-pointer">
+          <span>Port Knocking</span>
+          <input
+            type="checkbox"
+            checked={value.enable_port_knock}
+            onChange={(e) =>
+              onChange({ ...value, enable_port_knock: e.target.checked })
+            }
+            className="h-4 w-4 rounded border-slate-600 bg-slate-900 text-indigo-500"
+          />
+        </label>
+        <label className="flex items-center justify-between gap-2 text-xs text-slate-200 cursor-pointer">
+          <span>Trap Auto-Ban</span>
+          <input
+            type="checkbox"
+            checked={value.enable_trap_ban}
+            onChange={(e) =>
+              onChange({ ...value, enable_trap_ban: e.target.checked })
+            }
+            className="h-4 w-4 rounded border-slate-600 bg-slate-900 text-indigo-500"
+          />
+        </label>
+        <label className="flex items-center justify-between gap-2 text-xs text-slate-200 cursor-pointer">
+          <span>Public UDP</span>
+          <input
+            type="checkbox"
+            checked={value.enable_public_udp}
+            onChange={(e) =>
+              onChange({ ...value, enable_public_udp: e.target.checked })
+            }
+            className="h-4 w-4 rounded border-slate-600 bg-slate-900 text-indigo-500"
+          />
+        </label>
+      </div>
+    </div>
+  );
+}
+
 export function DashboardPage({
   servers,
   onRefresh,
@@ -44,7 +177,15 @@ export function DashboardPage({
   const [showRegister, setShowRegister] = useState(false);
   const [name, setName] = useState("");
   const [hostname, setHostname] = useState("");
+  const [registerSettings, setRegisterSettings] = useState<ServerSettingsPayload>(
+    DEFAULT_SERVER_SETTINGS
+  );
   const [submitting, setSubmitting] = useState(false);
+  const [editingServer, setEditingServer] = useState<ServerItem | null>(null);
+  const [editSettings, setEditSettings] = useState<ServerSettingsPayload>(
+    DEFAULT_SERVER_SETTINGS
+  );
+  const [savingSettings, setSavingSettings] = useState(false);
   const [credentials, setCredentials] = useState<ServerCredentials | null>(null);
   const [copiedToken, setCopiedToken] = useState(false);
   const [copiedCmd, setCopiedCmd] = useState(false);
@@ -66,17 +207,41 @@ export function DashboardPage({
     e.preventDefault();
     setSubmitting(true);
     try {
-      const creds = await api.registerServer({ name, hostname });
+      const creds = await api.registerServer({
+        name,
+        hostname,
+        ...registerSettings,
+      });
       setCredentials(creds);
       setShowRegister(false);
       setName("");
       setHostname("");
+      setRegisterSettings(DEFAULT_SERVER_SETTINGS);
       notify("success", `Registered server "${creds.server_name}". Copy the one-time pull token now.`);
       await onRefresh();
     } catch (err) {
       notify("error", err instanceof Error ? err.message : "Failed to register server");
     } finally {
       setSubmitting(false);
+    }
+  }
+
+  async function handleSaveSettings(e: FormEvent) {
+    e.preventDefault();
+    if (!editingServer) return;
+    setSavingSettings(true);
+    try {
+      await api.updateServerSettings(editingServer.id, editSettings);
+      notify(
+        "success",
+        `Updated settings for "${editingServer.name}". Publish a new revision for changes to take effect.`
+      );
+      setEditingServer(null);
+      await onRefresh();
+    } catch (err) {
+      notify("error", err instanceof Error ? err.message : "Failed to update server settings");
+    } finally {
+      setSavingSettings(false);
     }
   }
 
@@ -197,6 +362,7 @@ export function DashboardPage({
               <tr>
                 <th className="px-4 py-3">Node</th>
                 <th className="px-4 py-3">Status</th>
+                <th className="px-4 py-3">Ports & Flags</th>
                 <th className="px-4 py-3">Latest Revision</th>
                 <th className="px-4 py-3">Last Pulled</th>
                 <th className="px-4 py-3 text-right">Actions</th>
@@ -219,6 +385,40 @@ export function DashboardPage({
                       {srv.status_label}
                     </span>
                   </td>
+                  <td className="px-4 py-3">
+                    <div className="font-mono text-xs text-slate-300">
+                      SSH {srv.ssh_port} · Knock {srv.ssh_knock_port} · SNMP {srv.snmp_port}
+                    </div>
+                    <div className="mt-1 flex flex-wrap gap-1">
+                      <span
+                        className={`rounded px-1.5 py-0.5 text-[10px] font-medium ${
+                          srv.enable_port_knock
+                            ? "bg-indigo-500/15 text-indigo-300"
+                            : "bg-slate-800 text-slate-500"
+                        }`}
+                      >
+                        {srv.enable_port_knock ? "Knock: ON" : "Knock: OFF"}
+                      </span>
+                      <span
+                        className={`rounded px-1.5 py-0.5 text-[10px] font-medium ${
+                          srv.enable_trap_ban
+                            ? "bg-emerald-500/15 text-emerald-300"
+                            : "bg-slate-800 text-slate-500"
+                        }`}
+                      >
+                        {srv.enable_trap_ban ? "Trap-Ban: ON" : "Trap-Ban: OFF"}
+                      </span>
+                      <span
+                        className={`rounded px-1.5 py-0.5 text-[10px] font-medium ${
+                          srv.enable_public_udp
+                            ? "bg-amber-500/15 text-amber-300"
+                            : "bg-slate-800 text-slate-500"
+                        }`}
+                      >
+                        {srv.enable_public_udp ? "Public UDP: ON" : "Public UDP: OFF"}
+                      </span>
+                    </div>
+                  </td>
                   <td className="px-4 py-3 font-mono text-xs text-slate-300">
                     {srv.desired_revision > 0 ? `rev ${srv.desired_revision}` : "—"}
                   </td>
@@ -227,6 +427,17 @@ export function DashboardPage({
                   </td>
                   <td className="px-4 py-3">
                     <div className="flex items-center justify-end gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setEditingServer(srv);
+                          setEditSettings(settingsFromServer(srv));
+                        }}
+                        className="inline-flex items-center gap-1 rounded-md border border-slate-700 bg-slate-800 px-2.5 py-1.5 text-xs text-slate-200 hover:bg-slate-700"
+                      >
+                        <SlidersHorizontal className="h-3.5 w-3.5" />
+                        Edit Settings
+                      </button>
                       <button
                         type="button"
                         onClick={() => onNavigate("preview", srv.id)}
@@ -326,6 +537,11 @@ export function DashboardPage({
                   className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white focus:border-indigo-500 focus:outline-none"
                 />
               </div>
+              <ServerSettingsFields
+                idPrefix="reg"
+                value={registerSettings}
+                onChange={setRegisterSettings}
+              />
               <div className="flex justify-end gap-2 pt-2">
                 <button
                   type="button"
@@ -340,6 +556,57 @@ export function DashboardPage({
                   className="rounded-lg bg-indigo-600 px-4 py-2 text-sm font-semibold text-white hover:bg-indigo-500 disabled:opacity-50"
                 >
                   {submitting ? "Registering..." : "Create Node"}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Edit Server Settings Modal */}
+      {editingServer && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4"
+          role="dialog"
+          aria-modal="true"
+        >
+          <div className="w-full max-w-md rounded-xl border border-slate-700 bg-slate-900 p-6 shadow-2xl">
+            <h3 className="text-lg font-semibold text-white">
+              Edit Settings — {editingServer.name}
+            </h3>
+            <p className="mt-1 text-xs text-slate-400">
+              Update custom ports and nftables feature flags for {editingServer.hostname}.
+            </p>
+            <div className="mt-3 rounded-lg border border-amber-500/30 bg-amber-500/10 p-3 text-xs text-amber-200 space-y-1">
+              <p>
+                <strong>Warning:</strong> Ensure <code className="text-amber-100">Port</code> in{" "}
+                <code className="text-amber-100">/etc/ssh/sshd_config</code> matches your configured SSH port before running{" "}
+                <code className="text-amber-100">nft -f</code> to avoid locking yourself out.
+              </p>
+              <p className="text-amber-300/90">
+                Changes are saved as draft settings — click <strong>Publish</strong> afterward to apply them to the latest revision.
+              </p>
+            </div>
+            <form onSubmit={handleSaveSettings} className="mt-4 space-y-4">
+              <ServerSettingsFields
+                idPrefix="edit"
+                value={editSettings}
+                onChange={setEditSettings}
+              />
+              <div className="flex justify-end gap-2 pt-2">
+                <button
+                  type="button"
+                  onClick={() => setEditingServer(null)}
+                  className="rounded-lg border border-slate-700 bg-slate-800 px-4 py-2 text-sm text-slate-200 hover:bg-slate-700"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={savingSettings}
+                  className="rounded-lg bg-indigo-600 px-4 py-2 text-sm font-semibold text-white hover:bg-indigo-500 disabled:opacity-50"
+                >
+                  {savingSettings ? "Saving..." : "Save Settings"}
                 </button>
               </div>
             </form>

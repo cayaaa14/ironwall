@@ -36,6 +36,16 @@ pub struct NewServer {
     pub enable_trap_ban: bool,
 }
 
+#[derive(Debug, Clone)]
+pub struct ServerSettingsUpdate {
+    pub ssh_port: u16,
+    pub ssh_knock_port: u16,
+    pub snmp_port: u16,
+    pub enable_public_udp: bool,
+    pub enable_port_knock: bool,
+    pub enable_trap_ban: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, FromRow)]
 pub struct GroupRecord {
     pub id: i64,
