@@ -10,7 +10,8 @@ pub use oidc::{
     GOOGLE_ISSUER_URL,
 };
 pub use password::{
-    constant_time_eq, create_admin_user, generate_random_hex, hash_password, verify_password,
+    constant_time_eq, create_admin_user, create_sso_admin_user, generate_random_hex, hash_password,
+    verify_password,
 };
 
 /// Errors returned by authentication, OIDC verification, or password hashing.
@@ -77,6 +78,25 @@ impl AuthConfig {
             {
                 return true;
             }
+        }
+        false
+    }
+
+    /// Returns true if the email matches `allowed_admin_emails` or `allowed_hosted_domains`.
+    pub fn is_bootstrap_admin_email(&self, email: &str) -> bool {
+        let email_lower = email.trim().to_ascii_lowercase();
+        if self
+            .allowed_admin_emails
+            .iter()
+            .any(|allowed| allowed.trim().to_ascii_lowercase() == email_lower)
+        {
+            return true;
+        }
+        if let Some((_, domain)) = email_lower.split_once('@') {
+            return self
+                .allowed_hosted_domains
+                .iter()
+                .any(|allowed| allowed.trim().to_ascii_lowercase() == domain);
         }
         false
     }

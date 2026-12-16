@@ -8,8 +8,10 @@ use async_trait::async_trait;
 use axum::body::Body;
 use axum::http::{header, Method, Request, StatusCode};
 use http_body_util::BodyExt;
+use ironwall_server::app::build_combined_router;
 use ironwall_server::auth::{
-    create_admin_user, AuthConfig, AuthError, OidcAuthRequest, OidcProvider, OidcUserClaims,
+    create_admin_user, create_sso_admin_user, verify_password, AuthConfig, AuthError,
+    OidcAuthRequest, OidcProvider, OidcUserClaims,
 };
 use ironwall_server::db::Repository;
 use ironwall_server::rollout::RolloutService;
@@ -341,4 +343,80 @@ async fn argon2_password_login_audit_logs_disable_flag_and_csrf_protection() {
         .unwrap();
     assert_eq!(dis_res.status(), StatusCode::FORBIDDEN);
     let _ = dis_res.into_body().collect().await.unwrap();
+}
+
+#[tokio::test]
+async fn sso_only_admin_allows_oidc_login_and_rejects_password_login() {
+    assert!(!verify_password("", ""));
+    assert!(!verify_password("anything", ""));
+
+    let repo = Repository::connect("sqlite::memory:").await.unwrap();
+    repo.run_migrations().await.unwrap();
+    let created = create_sso_admin_user(&repo, "sso-admin@example.com")
+        .await
+        .unwrap();
+    assert!(created.password_hash.is_empty());
+
+    let oidc = Arc::new(MockOidcProvider {
+        expected_state: "state-sso-1".to_string(),
+        expected_nonce: "nonce-sso-1".to_string(),
+        claims: OidcUserClaims {
+            email: "sso-admin@example.com".to_string(),
+            email_verified: true,
+            hosted_domain: Some("example.com".to_string()),
+            nonce: "nonce-sso-1".to_string(),
+        },
+    });
+    let rollout = RolloutService::new(repo.clone());
+    let app = build_combined_router(repo, rollout, AuthConfig::default_for_tests(), Some(oidc));
+
+    // 1. Password login must be rejected for SSO-only account (empty password or any password)
+    for attempt in ["", "AdminPass!2026"] {
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/v1/admin/login")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header("x-forwarded-for", "10.0.0.21")
+                    .body(Body::from(
+                        json!({
+                            "email": "sso-admin@example.com",
+                            "password": attempt
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    // 2. Google OIDC login succeeds even without IRONWALL_ALLOWED_ADMIN_EMAILS
+    let start_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/auth/google/start")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(start_res.status(), StatusCode::SEE_OTHER);
+    let cookie = common::extract_cookie(&start_res);
+
+    let cb_res = app
+        .oneshot(
+            Request::builder()
+                .uri("/auth/google/callback?state=state-sso-1&code=code-ok")
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(cb_res.status(), StatusCode::SEE_OTHER);
 }

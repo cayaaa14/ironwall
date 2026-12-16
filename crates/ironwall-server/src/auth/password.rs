@@ -31,6 +31,9 @@ pub fn hash_password(password: &str) -> Result<String, AuthError> {
 
 /// Verifies a plaintext password against a stored PHC Argon2 hash string.
 pub fn verify_password(password: &str, stored_hash: &str) -> bool {
+    if stored_hash.trim().is_empty() {
+        return false;
+    }
     let Ok(parsed) = PasswordHash::new(stored_hash) else {
         return false;
     };
@@ -53,5 +56,15 @@ pub async fn create_admin_user(
             password_hash,
         })
         .await?;
+    Ok(record)
+}
+
+/// Creates a new SSO-only admin user (empty password hash) in SQLite.
+pub async fn create_sso_admin_user(
+    repo: &Repository,
+    email: &str,
+) -> Result<AdminUserRecord, AuthError> {
+    let normalized_email = email.trim().to_ascii_lowercase();
+    let record = repo.create_sso_admin_user(&normalized_email).await?;
     Ok(record)
 }

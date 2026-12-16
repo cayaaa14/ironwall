@@ -4,6 +4,7 @@ import { LoginPage } from "../pages/LoginPage";
 import { DashboardPage } from "../pages/DashboardPage";
 import { SetsPage } from "../pages/SetsPage";
 import { PreviewPage } from "../pages/PreviewPage";
+import { AdminsPage } from "../pages/AdminsPage";
 import type { GroupItem, ServerItem, SetCatalogItem } from "../types";
 
 const sampleCatalog: SetCatalogItem[] = [
@@ -327,6 +328,102 @@ describe("Ironwall React Frontend", () => {
       );
       expect(screen.getByText(/server pull credentials — web-02/i)).toBeInTheDocument();
       expect(screen.getByText("iw_cloned_token_123")).toBeInTheDocument();
+    });
+  });
+
+  it("renders AdminsPage with SSO Only/Password badges, anti-lockout self buttons, and Add/Reset/Delete flows", async () => {
+    const usersList = [
+      {
+        id: 1,
+        email: "admin@example.com",
+        has_password: true,
+        is_active: true,
+        created_at: 1765800000,
+      },
+      {
+        id: 2,
+        email: "sso@example.com",
+        has_password: false,
+        is_active: true,
+        created_at: 1765800010,
+      },
+    ];
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce({
+        ok: true,
+        text: async () => JSON.stringify({ users: usersList }),
+      })
+      .mockResolvedValueOnce({
+        ok: true,
+        text: async () =>
+          JSON.stringify({
+            user: {
+              id: 3,
+              email: "new-sso@example.com",
+              has_password: false,
+              is_active: true,
+              created_at: 1765800020,
+            },
+          }),
+      })
+      .mockResolvedValueOnce({
+        ok: true,
+        text: async () => JSON.stringify({ users: usersList }),
+      })
+      .mockResolvedValueOnce({
+        ok: true,
+        text: async () => JSON.stringify({ deleted: true, id: 2 }),
+      })
+      .mockResolvedValueOnce({
+        ok: true,
+        text: async () => JSON.stringify({ users: [usersList[0]] }),
+      });
+
+    vi.stubGlobal("fetch", fetchMock);
+
+    render(<AdminsPage currentUserEmail="admin@example.com" notify={vi.fn()} />);
+
+    await waitFor(() => {
+      expect(screen.getByText("admin@example.com")).toBeInTheDocument();
+      expect(screen.getByText("sso@example.com")).toBeInTheDocument();
+    });
+
+    expect(screen.getByText("SSO + Password")).toBeInTheDocument();
+    expect(screen.getByText("SSO Only")).toBeInTheDocument();
+
+    // Self Disable and Delete buttons are disabled
+    const disableBtns = screen.getAllByRole("button", { name: /^disable$/i });
+    const deleteBtns = screen.getAllByRole("button", { name: /^delete$/i });
+    expect(disableBtns[0]).toBeDisabled();
+    expect(deleteBtns[0]).toBeDisabled();
+    expect(disableBtns[1]).not.toBeDisabled();
+    expect(deleteBtns[1]).not.toBeDisabled();
+
+    // Add Admin (SSO Only)
+    fireEvent.click(screen.getByRole("button", { name: /add admin/i }));
+    fireEvent.change(screen.getByLabelText(/admin email/i), {
+      target: { value: "new-sso@example.com" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: /create admin/i }));
+
+    await waitFor(() => {
+      expect(fetchMock).toHaveBeenCalledWith(
+        "/api/v1/admin/users",
+        expect.objectContaining({ method: "POST" })
+      );
+    });
+
+    // Delete second admin with confirmation
+    fireEvent.click(screen.getAllByRole("button", { name: /^delete$/i })[1]);
+    expect(screen.getByText(/delete admin "sso@example\.com"\?/i)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: /delete admin/i }));
+
+    await waitFor(() => {
+      expect(fetchMock).toHaveBeenCalledWith(
+        "/api/v1/admin/users/2",
+        expect.objectContaining({ method: "DELETE" })
+      );
     });
   });
 });

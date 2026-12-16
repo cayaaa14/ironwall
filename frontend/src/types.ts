@@ -94,6 +94,14 @@ export interface AuditLogItem {
   created_at: number;
 }
 
+export interface AdminUserItem {
+  id: number;
+  email: string;
+  has_password: boolean;
+  is_active: boolean;
+  created_at: number;
+}
+
 export interface ToastMessage {
   id: number;
   kind: "success" | "error";

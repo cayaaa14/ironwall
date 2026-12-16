@@ -1193,3 +1193,278 @@ async fn admin_api_clone_server_copies_profile_group_and_server_set_entries_atom
         .iter()
         .any(|l| l["action"] == "clone_server"));
 }
+
+#[tokio::test]
+async fn admin_api_users_crud_anti_lockout_immediate_revocation_and_audit_flow() {
+    let (_repo, app) = setup_app().await;
+    let (cookie, csrf) = login_json(&app).await;
+
+    // 1. GET /api/v1/admin/users lists seeded admin without exposing password_hash
+    let list_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/admin/users")
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(list_res.status(), StatusCode::OK);
+    let list_json = read_json(list_res).await;
+    let users = list_json["users"].as_array().unwrap();
+    assert_eq!(users.len(), 1);
+    assert_eq!(users[0]["email"], "admin@example.com");
+    assert_eq!(users[0]["has_password"], true);
+    assert_eq!(users[0]["is_active"], true);
+    assert!(users[0].get("password_hash").is_none());
+    let primary_id = users[0]["id"].as_i64().unwrap();
+
+    // 2. Anti-lockout: cannot disable or delete self (and last active admin)
+    let self_disable = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PATCH)
+                .uri(format!("/api/v1/admin/users/{primary_id}"))
+                .header(header::COOKIE, &cookie)
+                .header("X-CSRF-Token", &csrf)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({ "is_active": false }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(self_disable.status(), StatusCode::UNPROCESSABLE_ENTITY);
+
+    let self_delete = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::DELETE)
+                .uri(format!("/api/v1/admin/users/{primary_id}"))
+                .header(header::COOKIE, &cookie)
+                .header("X-CSRF-Token", &csrf)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(self_delete.status(), StatusCode::UNPROCESSABLE_ENTITY);
+
+    // 3. POST /api/v1/admin/users validation (invalid email -> 422, duplicate -> 409)
+    let bad_email = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/admin/users")
+                .header(header::COOKIE, &cookie)
+                .header("X-CSRF-Token", &csrf)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({ "email": "not-an-email" }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad_email.status(), StatusCode::UNPROCESSABLE_ENTITY);
+
+    let dup_email = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/admin/users")
+                .header(header::COOKIE, &cookie)
+                .header("X-CSRF-Token", &csrf)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({ "email": "admin@example.com" }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(dup_email.status(), StatusCode::CONFLICT);
+
+    // 4. Create SSO-only admin and password admin
+    let create_sso = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/admin/users")
+                .header(header::COOKIE, &cookie)
+                .header("X-CSRF-Token", &csrf)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({ "email": "sso-ops@example.com" }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(create_sso.status(), StatusCode::CREATED);
+    let sso_user = read_json(create_sso).await;
+    assert_eq!(sso_user["user"]["has_password"], false);
+    assert_eq!(sso_user["user"]["is_active"], true);
+
+    let create_pw = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/admin/users")
+                .header(header::COOKIE, &cookie)
+                .header("X-CSRF-Token", &csrf)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "email": "ops2@example.com",
+                        "password": "SecondAdmin!2026"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(create_pw.status(), StatusCode::CREATED);
+    let ops2_id = read_json(create_pw).await["user"]["id"].as_i64().unwrap();
+
+    // 5. Log in as ops2@example.com
+    let login2 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/admin/login")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("x-forwarded-for", "10.0.0.30")
+                .body(Body::from(
+                    json!({
+                        "email": "ops2@example.com",
+                        "password": "SecondAdmin!2026"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(login2.status(), StatusCode::OK);
+    let cookie2 = common::extract_cookie(&login2);
+
+    let ops2_ok = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/admin/servers")
+                .header(header::COOKIE, &cookie2)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ops2_ok.status(), StatusCode::OK);
+
+    // 6. Disable ops2 -> immediate revocation (existing session cookie2 returns 401)
+    let disable_ops2 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PATCH)
+                .uri(format!("/api/v1/admin/users/{ops2_id}"))
+                .header(header::COOKIE, &cookie)
+                .header("X-CSRF-Token", &csrf)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({ "is_active": false }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(disable_ops2.status(), StatusCode::OK);
+
+    let ops2_revoked = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/admin/servers")
+                .header(header::COOKIE, &cookie2)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ops2_revoked.status(), StatusCode::UNAUTHORIZED);
+
+    // 7. Re-enable ops2 + reset password, then delete ops2 -> immediate revocation again
+    let reset_pw = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PATCH)
+                .uri(format!("/api/v1/admin/users/{ops2_id}"))
+                .header(header::COOKIE, &cookie)
+                .header("X-CSRF-Token", &csrf)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "is_active": true,
+                        "password": "NewPassword!2026"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(reset_pw.status(), StatusCode::OK);
+
+    let del_ops2 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::DELETE)
+                .uri(format!("/api/v1/admin/users/{ops2_id}"))
+                .header(header::COOKIE, &cookie)
+                .header("X-CSRF-Token", &csrf)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(del_ops2.status(), StatusCode::OK);
+
+    let ops2_deleted_revoked = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/admin/servers")
+                .header(header::COOKIE, &cookie2)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ops2_deleted_revoked.status(), StatusCode::UNAUTHORIZED);
+
+    // 8. Audit logs contain create_admin_user, update_admin_user, delete_admin_user
+    let audit = read_json(
+        app.oneshot(
+            Request::builder()
+                .uri("/api/v1/admin/audit-logs?limit=20")
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap(),
+    )
+    .await;
+    let logs = audit["logs"].as_array().unwrap();
+    assert!(logs.iter().any(|l| l["action"] == "create_admin_user"));
+    assert!(logs.iter().any(|l| l["action"] == "update_admin_user"));
+    assert!(logs.iter().any(|l| l["action"] == "delete_admin_user"));
+}
