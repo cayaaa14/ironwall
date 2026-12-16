@@ -171,6 +171,7 @@ export function App() {
         {tab === "dashboard" && (
           <DashboardPage
             servers={servers}
+            groups={groups}
             onRefresh={loadCoreData}
             onNavigate={(nextTab, serverId) => {
               setSelectedServerId(serverId);

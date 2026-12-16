@@ -3,11 +3,11 @@ use axum::http::{header, HeaderMap, HeaderName, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use ironwall_shared::crypto::sha256_hex;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use tower_sessions::Session;
 
 use crate::auth::generate_random_hex;
-use crate::db::{NewAuditLog, NewServer, ServerRecord, ServerSettingsUpdate};
+use crate::db::{DbError, NewAuditLog, NewGroup, NewServer, ServerRecord, ServerSettingsUpdate};
 use crate::keys::hash_server_token;
 use crate::web::WebState;
 
@@ -59,6 +59,8 @@ pub(super) struct ServerItem {
     id: i64,
     name: String,
     hostname: String,
+    group_id: Option<i64>,
+    group_name: Option<String>,
     ssh_port: i64,
     ssh_knock_port: i64,
     snmp_port: i64,
@@ -71,13 +73,19 @@ pub(super) struct ServerItem {
     last_seen_at: Option<i64>,
 }
 
-impl From<ServerRecord> for ServerItem {
-    fn from(s: ServerRecord) -> Self {
+impl ServerItem {
+    fn from_record(s: ServerRecord, group: Option<(i64, String)>) -> Self {
         let label = status_label(&s.sync_status, s.desired_revision);
+        let (group_id, group_name) = match group {
+            Some((id, name)) => (Some(id), Some(name)),
+            None => (None, None),
+        };
         Self {
             id: s.id,
             name: s.name,
             hostname: s.hostname,
+            group_id,
+            group_name,
             ssh_port: s.ssh_port,
             ssh_knock_port: s.ssh_knock_port,
             snmp_port: s.snmp_port,
@@ -101,12 +109,22 @@ pub(super) struct ServersResponse {
 pub(super) struct RegisterServerRequest {
     name: String,
     hostname: String,
+    group_id: Option<i64>,
     ssh_port: Option<u16>,
     ssh_knock_port: Option<u16>,
     snmp_port: Option<u16>,
     enable_public_udp: Option<bool>,
     enable_port_knock: Option<bool>,
     enable_trap_ban: Option<bool>,
+}
+
+fn deserialize_optional_nullable_i64<'de, D>(
+    deserializer: D,
+) -> Result<Option<Option<i64>>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Option::<i64>::deserialize(deserializer).map(Some)
 }
 
 #[derive(Deserialize)]
@@ -117,6 +135,31 @@ pub(super) struct UpdateServerSettingsRequest {
     enable_public_udp: bool,
     enable_port_knock: bool,
     enable_trap_ban: bool,
+    #[serde(default, deserialize_with = "deserialize_optional_nullable_i64")]
+    group_id: Option<Option<i64>>,
+}
+
+#[derive(Deserialize)]
+pub(super) struct CloneServerRequest {
+    name: String,
+    hostname: String,
+}
+
+#[derive(Deserialize)]
+pub(super) struct CreateGroupRequest {
+    name: String,
+    description: Option<String>,
+}
+
+#[derive(Serialize)]
+pub(super) struct CreateGroupResponse {
+    group: GroupItem,
+}
+
+#[derive(Serialize)]
+pub(super) struct DeleteGroupResponse {
+    deleted: bool,
+    id: i64,
 }
 
 #[derive(Serialize)]
@@ -208,14 +251,36 @@ pub(super) struct PublishAllResponse {
     server_ids: Vec<i64>,
 }
 
+fn is_unique_violation(err: &DbError) -> bool {
+    matches!(
+        err,
+        DbError::Sqlx(sqlx::Error::Database(db_err)) if db_err.is_unique_violation()
+    )
+}
+
+fn generate_server_token() -> Result<(String, String), ApiError> {
+    let token_suffix = generate_random_hex(24)
+        .map_err(|_| ApiError::Internal("token generation failed".to_string()))?;
+    let raw_token = format!("iw_{token_suffix}");
+    let token_hash = hash_server_token(&raw_token);
+    Ok((raw_token, token_hash))
+}
+
 pub(super) async fn list_servers(
     State(state): State<WebState>,
     session: Session,
 ) -> Result<Json<ServersResponse>, ApiError> {
     require_admin_json(&session).await?;
     let rows = state.repo.list_servers().await?;
+    let group_map = state.repo.list_server_group_map().await?;
     Ok(Json(ServersResponse {
-        servers: rows.into_iter().map(ServerItem::from).collect(),
+        servers: rows
+            .into_iter()
+            .map(|s| {
+                let grp = group_map.get(&s.id).cloned();
+                ServerItem::from_record(s, grp)
+            })
+            .collect(),
     }))
 }
 
@@ -244,10 +309,15 @@ pub(super) async fn register_server(
     let enable_trap_ban = req.enable_trap_ban.unwrap_or(true);
     validate_server_settings(ssh_port, ssh_knock_port, snmp_port, enable_port_knock)?;
 
-    let token_suffix = generate_random_hex(24)
-        .map_err(|_| ApiError::Internal("token generation failed".to_string()))?;
-    let raw_token = format!("iw_{token_suffix}");
-    let token_hash = hash_server_token(&raw_token);
+    if let Some(gid) = req.group_id {
+        if state.repo.get_group(gid).await?.is_none() {
+            return Err(ApiError::Unprocessable(
+                "selected group not found".to_string(),
+            ));
+        }
+    }
+
+    let (raw_token, token_hash) = generate_server_token()?;
 
     let created = state
         .repo
@@ -263,7 +333,17 @@ pub(super) async fn register_server(
             enable_trap_ban,
         })
         .await
-        .map_err(|_| ApiError::Unprocessable("failed to create server".to_string()))?;
+        .map_err(|err| {
+            if is_unique_violation(&err) {
+                ApiError::Conflict("server name already exists".to_string())
+            } else {
+                ApiError::Unprocessable("failed to create server".to_string())
+            }
+        })?;
+
+    if let Some(gid) = req.group_id {
+        state.repo.set_server_group(created.id, Some(gid)).await?;
+    }
 
     let _ = state
         .repo
@@ -310,6 +390,14 @@ pub(super) async fn update_server_settings(
         req.enable_port_knock,
     )?;
 
+    if let Some(Some(gid)) = req.group_id {
+        if state.repo.get_group(gid).await?.is_none() {
+            return Err(ApiError::Unprocessable(
+                "selected group not found".to_string(),
+            ));
+        }
+    }
+
     let updated = state
         .repo
         .update_server_settings(
@@ -326,6 +414,18 @@ pub(super) async fn update_server_settings(
         .await?
         .ok_or_else(|| ApiError::NotFound("server not found".to_string()))?;
 
+    if let Some(next_group) = req.group_id {
+        state.repo.set_server_group(server_id, next_group).await?;
+    }
+
+    let group_info = state
+        .repo
+        .list_groups_for_server(server_id)
+        .await?
+        .into_iter()
+        .next()
+        .map(|g| (g.id, g.name));
+
     let _ = state
         .repo
         .append_audit_log(NewAuditLog {
@@ -335,6 +435,7 @@ pub(super) async fn update_server_settings(
             target_id: server_id.to_string(),
             detail_json: serde_json::json!({
                 "name": updated.name,
+                "group_id": group_info.as_ref().map(|(id, _)| *id),
                 "ssh_port": updated.ssh_port,
                 "ssh_knock_port": updated.ssh_knock_port,
                 "snmp_port": updated.snmp_port,
@@ -347,8 +448,70 @@ pub(super) async fn update_server_settings(
         .await;
 
     Ok(Json(UpdateServerSettingsResponse {
-        server: ServerItem::from(updated),
+        server: ServerItem::from_record(updated, group_info),
     }))
+}
+
+pub(super) async fn clone_server(
+    State(state): State<WebState>,
+    session: Session,
+    headers: HeaderMap,
+    Path(source_server_id): Path<i64>,
+    Json(req): Json<CloneServerRequest>,
+) -> Result<(StatusCode, Json<ServerCredentialsResponse>), ApiError> {
+    let admin_email = require_admin_json(&session).await?;
+    verify_csrf_header(&session, &headers).await?;
+
+    let name = req.name.trim();
+    let hostname = req.hostname.trim();
+    if name.is_empty() || hostname.is_empty() {
+        return Err(ApiError::Unprocessable(
+            "name and hostname are required".to_string(),
+        ));
+    }
+
+    let (raw_token, token_hash) = generate_server_token()?;
+    let cloned = state
+        .repo
+        .clone_server(source_server_id, name, hostname, &token_hash)
+        .await
+        .map_err(|err| {
+            if is_unique_violation(&err) {
+                ApiError::Conflict("server name already exists".to_string())
+            } else {
+                ApiError::from(err)
+            }
+        })?
+        .ok_or_else(|| ApiError::NotFound("source server not found".to_string()))?;
+
+    let _ = state
+        .repo
+        .append_audit_log(NewAuditLog {
+            actor: admin_email,
+            action: "clone_server".to_string(),
+            target_type: "server".to_string(),
+            target_id: cloned.id.to_string(),
+            detail_json: serde_json::json!({
+                "source_server_id": source_server_id,
+                "name": cloned.name,
+                "hostname": cloned.hostname,
+            })
+            .to_string(),
+        })
+        .await;
+
+    let pull_command = build_pull_command(&raw_token);
+
+    Ok((
+        StatusCode::CREATED,
+        Json(ServerCredentialsResponse {
+            server_id: cloned.id,
+            server_name: cloned.name,
+            hostname: cloned.hostname,
+            server_token: raw_token,
+            pull_command,
+        }),
+    ))
 }
 
 pub(super) async fn rotate_server_token(
@@ -417,6 +580,98 @@ pub(super) async fn list_groups(
                 created_at: g.created_at,
             })
             .collect(),
+    }))
+}
+
+pub(super) async fn create_group(
+    State(state): State<WebState>,
+    session: Session,
+    headers: HeaderMap,
+    Json(req): Json<CreateGroupRequest>,
+) -> Result<(StatusCode, Json<CreateGroupResponse>), ApiError> {
+    let admin_email = require_admin_json(&session).await?;
+    verify_csrf_header(&session, &headers).await?;
+
+    let name = req.name.trim();
+    if name.is_empty() {
+        return Err(ApiError::Unprocessable(
+            "group name is required".to_string(),
+        ));
+    }
+    let description = req
+        .description
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    let created = state
+        .repo
+        .create_group(NewGroup {
+            name: name.to_string(),
+            description,
+        })
+        .await
+        .map_err(|err| {
+            if is_unique_violation(&err) {
+                ApiError::Conflict("group name already exists".to_string())
+            } else {
+                ApiError::from(err)
+            }
+        })?;
+
+    let _ = state
+        .repo
+        .append_audit_log(NewAuditLog {
+            actor: admin_email,
+            action: "create_group".to_string(),
+            target_type: "group".to_string(),
+            target_id: created.id.to_string(),
+            detail_json: serde_json::json!({ "name": created.name }).to_string(),
+        })
+        .await;
+
+    Ok((
+        StatusCode::CREATED,
+        Json(CreateGroupResponse {
+            group: GroupItem {
+                id: created.id,
+                name: created.name,
+                description: created.description,
+                created_at: created.created_at,
+            },
+        }),
+    ))
+}
+
+pub(super) async fn delete_group(
+    State(state): State<WebState>,
+    session: Session,
+    headers: HeaderMap,
+    Path(group_id): Path<i64>,
+) -> Result<Json<DeleteGroupResponse>, ApiError> {
+    let admin_email = require_admin_json(&session).await?;
+    verify_csrf_header(&session, &headers).await?;
+
+    let deleted = state.repo.delete_group(group_id).await?;
+    if !deleted {
+        return Err(ApiError::NotFound("group not found".to_string()));
+    }
+
+    let _ = state
+        .repo
+        .append_audit_log(NewAuditLog {
+            actor: admin_email,
+            action: "delete_group".to_string(),
+            target_type: "group".to_string(),
+            target_id: group_id.to_string(),
+            detail_json: serde_json::json!({ "id": group_id }).to_string(),
+        })
+        .await;
+
+    Ok(Json(DeleteGroupResponse {
+        deleted: true,
+        id: group_id,
     }))
 }
 

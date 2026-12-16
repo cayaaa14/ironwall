@@ -9,13 +9,21 @@ import {
   Eye,
   Send,
   SlidersHorizontal,
+  FolderTree,
+  Trash2,
 } from "lucide-react";
 import { api } from "../api";
 import { ConfirmModal } from "../components/ConfirmModal";
-import type { ServerCredentials, ServerItem, ServerSettingsPayload } from "../types";
+import type {
+  GroupItem,
+  ServerCredentials,
+  ServerItem,
+  ServerSettingsPayload,
+} from "../types";
 
 interface DashboardPageProps {
   servers: ServerItem[];
+  groups?: GroupItem[];
   onRefresh: () => Promise<void>;
   onNavigate: (tab: "preview", serverId: number) => void;
   notify: (kind: "success" | "error", text: string) => void;
@@ -37,6 +45,7 @@ function formatLastPulled(ts: number | null): string {
 }
 
 const DEFAULT_SERVER_SETTINGS: ServerSettingsPayload = {
+  group_id: null,
   ssh_port: 22,
   ssh_knock_port: 2222,
   snmp_port: 161,
@@ -47,6 +56,7 @@ const DEFAULT_SERVER_SETTINGS: ServerSettingsPayload = {
 
 function settingsFromServer(srv: ServerItem): ServerSettingsPayload {
   return {
+    group_id: srv.group_id,
     ssh_port: srv.ssh_port,
     ssh_knock_port: srv.ssh_knock_port,
     snmp_port: srv.snmp_port,
@@ -58,13 +68,41 @@ function settingsFromServer(srv: ServerItem): ServerSettingsPayload {
 
 interface ServerSettingsFieldsProps {
   idPrefix: string;
+  groups: GroupItem[];
   value: ServerSettingsPayload;
   onChange: (next: ServerSettingsPayload) => void;
 }
 
-function ServerSettingsFields({ idPrefix, value, onChange }: ServerSettingsFieldsProps) {
+function ServerSettingsFields({ idPrefix, groups, value, onChange }: ServerSettingsFieldsProps) {
   return (
     <div className="space-y-4">
+      <div>
+        <label
+          htmlFor={`${idPrefix}-group`}
+          className="mb-1 block text-xs font-medium text-slate-300"
+        >
+          Server Group
+        </label>
+        <select
+          id={`${idPrefix}-group`}
+          value={value.group_id ?? ""}
+          onChange={(e) =>
+            onChange({
+              ...value,
+              group_id: e.target.value ? Number(e.target.value) : null,
+            })
+          }
+          className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white focus:border-indigo-500 focus:outline-none"
+        >
+          <option value="">— No Group —</option>
+          {groups.map((g) => (
+            <option key={g.id} value={g.id}>
+              {g.name}
+            </option>
+          ))}
+        </select>
+      </div>
+
       <div className="grid grid-cols-3 gap-3">
         <div>
           <label
@@ -170,6 +208,7 @@ function ServerSettingsFields({ idPrefix, value, onChange }: ServerSettingsField
 
 export function DashboardPage({
   servers,
+  groups = [],
   onRefresh,
   onNavigate,
   notify,
@@ -186,6 +225,14 @@ export function DashboardPage({
     DEFAULT_SERVER_SETTINGS
   );
   const [savingSettings, setSavingSettings] = useState(false);
+  const [showGroupsModal, setShowGroupsModal] = useState(false);
+  const [newGroupName, setNewGroupName] = useState("");
+  const [newGroupDesc, setNewGroupDesc] = useState("");
+  const [creatingGroup, setCreatingGroup] = useState(false);
+  const [cloneSource, setCloneSource] = useState<ServerItem | null>(null);
+  const [cloneName, setCloneName] = useState("");
+  const [cloneHostname, setCloneHostname] = useState("");
+  const [cloning, setCloning] = useState(false);
   const [credentials, setCredentials] = useState<ServerCredentials | null>(null);
   const [copiedToken, setCopiedToken] = useState(false);
   const [copiedCmd, setCopiedCmd] = useState(false);
@@ -245,6 +292,50 @@ export function DashboardPage({
     }
   }
 
+  async function handleCreateGroup(e: FormEvent) {
+    e.preventDefault();
+    setCreatingGroup(true);
+    try {
+      const res = await api.createGroup({
+        name: newGroupName,
+        description: newGroupDesc.trim() || null,
+      });
+      setNewGroupName("");
+      setNewGroupDesc("");
+      notify("success", `Created group "${res.group.name}".`);
+      await onRefresh();
+    } catch (err) {
+      notify("error", err instanceof Error ? err.message : "Failed to create group");
+    } finally {
+      setCreatingGroup(false);
+    }
+  }
+
+  async function handleCloneServer(e: FormEvent) {
+    e.preventDefault();
+    if (!cloneSource) return;
+    setCloning(true);
+    try {
+      const creds = await api.cloneServer(cloneSource.id, {
+        name: cloneName,
+        hostname: cloneHostname,
+      });
+      setCloneSource(null);
+      setCloneName("");
+      setCloneHostname("");
+      setCredentials(creds);
+      notify(
+        "success",
+        `Cloned "${cloneSource.name}" to "${creds.server_name}". Copy the one-time pull token now.`
+      );
+      await onRefresh();
+    } catch (err) {
+      notify("error", err instanceof Error ? err.message : "Failed to clone server");
+    } finally {
+      setCloning(false);
+    }
+  }
+
   async function copyText(text: string, kind: "token" | "cmd") {
     try {
       await navigator.clipboard.writeText(text);
@@ -285,6 +376,14 @@ export function DashboardPage({
           </p>
         </div>
         <div className="flex items-center gap-2.5">
+          <button
+            type="button"
+            onClick={() => setShowGroupsModal(true)}
+            className="inline-flex items-center gap-2 rounded-lg border border-slate-700 bg-slate-800 px-3.5 py-2 text-sm font-medium text-slate-200 hover:bg-slate-700"
+          >
+            <FolderTree className="h-4 w-4" />
+            Manage Groups ({groups.length})
+          </button>
           {servers.length > 0 && (
             <button
               type="button"
@@ -361,6 +460,7 @@ export function DashboardPage({
             <thead className="bg-slate-900 text-left text-xs uppercase tracking-wider text-slate-400">
               <tr>
                 <th className="px-4 py-3">Node</th>
+                <th className="px-4 py-3">Group</th>
                 <th className="px-4 py-3">Status</th>
                 <th className="px-4 py-3">Ports & Flags</th>
                 <th className="px-4 py-3">Latest Revision</th>
@@ -374,6 +474,15 @@ export function DashboardPage({
                   <td className="px-4 py-3">
                     <div className="font-semibold text-white">{srv.name}</div>
                     <div className="text-xs text-slate-400">{srv.hostname}</div>
+                  </td>
+                  <td className="px-4 py-3 text-xs">
+                    {srv.group_name ? (
+                      <span className="inline-flex items-center rounded-md border border-indigo-500/30 bg-indigo-500/10 px-2 py-0.5 font-medium text-indigo-200">
+                        {srv.group_name}
+                      </span>
+                    ) : (
+                      <span className="text-slate-500">—</span>
+                    )}
                   </td>
                   <td className="px-4 py-3">
                     <span
@@ -427,6 +536,18 @@ export function DashboardPage({
                   </td>
                   <td className="px-4 py-3">
                     <div className="flex items-center justify-end gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setCloneSource(srv);
+                          setCloneName(`${srv.name}-copy`);
+                          setCloneHostname("");
+                        }}
+                        className="inline-flex items-center gap-1 rounded-md border border-slate-700 bg-slate-800 px-2.5 py-1.5 text-xs text-slate-200 hover:bg-slate-700"
+                      >
+                        <Copy className="h-3.5 w-3.5" />
+                        Clone
+                      </button>
                       <button
                         type="button"
                         onClick={() => {
@@ -539,6 +660,7 @@ export function DashboardPage({
               </div>
               <ServerSettingsFields
                 idPrefix="reg"
+                groups={groups}
                 value={registerSettings}
                 onChange={setRegisterSettings}
               />
@@ -590,6 +712,7 @@ export function DashboardPage({
             <form onSubmit={handleSaveSettings} className="mt-4 space-y-4">
               <ServerSettingsFields
                 idPrefix="edit"
+                groups={groups}
                 value={editSettings}
                 onChange={setEditSettings}
               />
@@ -607,6 +730,176 @@ export function DashboardPage({
                   className="rounded-lg bg-indigo-600 px-4 py-2 text-sm font-semibold text-white hover:bg-indigo-500 disabled:opacity-50"
                 >
                   {savingSettings ? "Saving..." : "Save Settings"}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Server Groups Management Modal */}
+      {showGroupsModal && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4"
+          role="dialog"
+          aria-modal="true"
+        >
+          <div className="w-full max-w-lg rounded-xl border border-slate-700 bg-slate-900 p-6 shadow-2xl space-y-4">
+            <div className="flex items-start justify-between gap-2">
+              <div>
+                <h3 className="text-lg font-semibold text-white">Server Groups</h3>
+                <p className="mt-1 text-xs text-slate-400">
+                  Organize servers into groups to share Group-layer nftables sets.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowGroupsModal(false)}
+                className="rounded-lg border border-slate-700 bg-slate-800 px-3 py-1 text-xs text-slate-200 hover:bg-slate-700"
+              >
+                Close
+              </button>
+            </div>
+
+            <form onSubmit={handleCreateGroup} className="space-y-3 rounded-lg border border-slate-800 bg-slate-950/60 p-3">
+              <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                <div>
+                  <label htmlFor="grp-name" className="mb-1 block text-xs font-medium text-slate-300">
+                    Group Name
+                  </label>
+                  <input
+                    id="grp-name"
+                    required
+                    value={newGroupName}
+                    onChange={(e) => setNewGroupName(e.target.value)}
+                    placeholder="web-edge"
+                    className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 text-sm text-white focus:border-indigo-500 focus:outline-none"
+                  />
+                </div>
+                <div>
+                  <label htmlFor="grp-desc" className="mb-1 block text-xs font-medium text-slate-300">
+                    Description (optional)
+                  </label>
+                  <input
+                    id="grp-desc"
+                    value={newGroupDesc}
+                    onChange={(e) => setNewGroupDesc(e.target.value)}
+                    placeholder="Edge proxy nodes"
+                    className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 text-sm text-white focus:border-indigo-500 focus:outline-none"
+                  />
+                </div>
+              </div>
+              <div className="flex justify-end">
+                <button
+                  type="submit"
+                  disabled={creatingGroup}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-indigo-500 disabled:opacity-50"
+                >
+                  <Plus className="h-3.5 w-3.5" />
+                  {creatingGroup ? "Creating..." : "Create Group"}
+                </button>
+              </div>
+            </form>
+
+            <div className="max-h-60 overflow-y-auto divide-y divide-slate-800 rounded-lg border border-slate-800">
+              {groups.length === 0 ? (
+                <div className="p-4 text-center text-xs text-slate-400">
+                  No groups created yet.
+                </div>
+              ) : (
+                groups.map((grp) => (
+                  <div key={grp.id} className="flex items-center justify-between gap-3 px-3 py-2.5">
+                    <div>
+                      <div className="text-sm font-medium text-white">{grp.name}</div>
+                      {grp.description && (
+                        <div className="text-xs text-slate-400">{grp.description}</div>
+                      )}
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setConfirmAction({
+                          title: `Delete Group "${grp.name}"?`,
+                          description:
+                            "Servers assigned to this group will be unassigned (group set to None), and group-scoped set entries will no longer apply.",
+                          confirmLabel: "Delete Group",
+                          danger: true,
+                          run: async () => {
+                            await api.deleteGroup(grp.id);
+                            notify("success", `Deleted group "${grp.name}".`);
+                            await onRefresh();
+                          },
+                        })
+                      }
+                      className="inline-flex items-center gap-1 rounded-md border border-rose-500/40 bg-rose-500/10 px-2.5 py-1 text-xs text-rose-200 hover:bg-rose-500/20"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                      Delete
+                    </button>
+                  </div>
+                ))
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Clone Server Modal */}
+      {cloneSource && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4"
+          role="dialog"
+          aria-modal="true"
+        >
+          <div className="w-full max-w-md rounded-xl border border-slate-700 bg-slate-900 p-6 shadow-2xl">
+            <h3 className="text-lg font-semibold text-white">
+              Clone Server — {cloneSource.name}
+            </h3>
+            <p className="mt-1 text-xs text-slate-400">
+              Copies ports, feature flags, group assignment, and all per-server set entries from{" "}
+              <strong className="text-slate-200">{cloneSource.name}</strong> into a new server with its own unique pull token.
+            </p>
+            <form onSubmit={handleCloneServer} className="mt-4 space-y-4">
+              <div>
+                <label htmlFor="clone-name" className="mb-1 block text-xs font-medium text-slate-300">
+                  New Server Name
+                </label>
+                <input
+                  id="clone-name"
+                  required
+                  value={cloneName}
+                  onChange={(e) => setCloneName(e.target.value)}
+                  placeholder="web02"
+                  className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white focus:border-indigo-500 focus:outline-none"
+                />
+              </div>
+              <div>
+                <label htmlFor="clone-host" className="mb-1 block text-xs font-medium text-slate-300">
+                  New Hostname / FQDN
+                </label>
+                <input
+                  id="clone-host"
+                  required
+                  value={cloneHostname}
+                  onChange={(e) => setCloneHostname(e.target.value)}
+                  placeholder="web02.internal"
+                  className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white focus:border-indigo-500 focus:outline-none"
+                />
+              </div>
+              <div className="flex justify-end gap-2 pt-2">
+                <button
+                  type="button"
+                  onClick={() => setCloneSource(null)}
+                  className="rounded-lg border border-slate-700 bg-slate-800 px-4 py-2 text-sm text-slate-200 hover:bg-slate-700"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={cloning}
+                  className="rounded-lg bg-indigo-600 px-4 py-2 text-sm font-semibold text-white hover:bg-indigo-500 disabled:opacity-50"
+                >
+                  {cloning ? "Cloning..." : "Clone Node"}
                 </button>
               </div>
             </form>
