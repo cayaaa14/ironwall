@@ -1,4 +1,6 @@
-use super::{DbError, GroupRecord, NewGroup, NewServer, Repository, ServerRecord};
+use super::{
+    DbError, GroupRecord, NewGroup, NewServer, Repository, ServerRecord, ServerSettingsUpdate,
+};
 
 impl Repository {
     // ---- servers ----
@@ -149,6 +151,38 @@ impl Repository {
         .execute(&self.pool)
         .await?;
         Ok(res.rows_affected() > 0)
+    }
+
+    /// Updates a server's port configuration and feature flags, returning the updated record if found.
+    pub async fn update_server_settings(
+        &self,
+        server_id: i64,
+        settings: ServerSettingsUpdate,
+    ) -> Result<Option<ServerRecord>, DbError> {
+        let row = sqlx::query_as::<_, ServerRecord>(
+            r#"
+            UPDATE servers
+            SET ssh_port = ?,
+                ssh_knock_port = ?,
+                snmp_port = ?,
+                enable_public_udp = ?,
+                enable_port_knock = ?,
+                enable_trap_ban = ?,
+                updated_at = unixepoch()
+            WHERE id = ?
+            RETURNING *
+            "#,
+        )
+        .bind(i64::from(settings.ssh_port))
+        .bind(i64::from(settings.ssh_knock_port))
+        .bind(i64::from(settings.snmp_port))
+        .bind(settings.enable_public_udp)
+        .bind(settings.enable_port_knock)
+        .bind(settings.enable_trap_ban)
+        .bind(server_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row)
     }
 
     // ---- groups & server_groups ----

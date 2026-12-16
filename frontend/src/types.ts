@@ -22,6 +22,15 @@ export interface ServerItem {
   last_seen_at: number | null;
 }
 
+export interface ServerSettingsPayload {
+  ssh_port: number;
+  ssh_knock_port: number;
+  snmp_port: number;
+  enable_public_udp: boolean;
+  enable_port_knock: boolean;
+  enable_trap_ban: boolean;
+}
+
 export interface ServerCredentials {
   server_id: number;
   server_name: string;

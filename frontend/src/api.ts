@@ -5,6 +5,7 @@ import type {
   PreviewResponse,
   ServerCredentials,
   ServerItem,
+  ServerSettingsPayload,
   SetCatalogItem,
   SetEntryItem,
 } from "./types";
@@ -32,7 +33,10 @@ async function request<T>(
   if (options.body && !headers.has("Content-Type")) {
     headers.set("Content-Type", "application/json");
   }
-  if ((method === "POST" || method === "DELETE" || method === "PUT") && currentCsrfToken) {
+  if (
+    (method === "POST" || method === "DELETE" || method === "PUT" || method === "PATCH") &&
+    currentCsrfToken
+  ) {
     headers.set("X-CSRF-Token", currentCsrfToken);
   }
 
@@ -80,9 +84,14 @@ export const api = {
   logout: () =>
     request<{ ok: boolean }>("/api/v1/admin/logout", { method: "POST" }),
   listServers: () => request<{ servers: ServerItem[] }>("/api/v1/admin/servers"),
-  registerServer: (payload: { name: string; hostname: string }) =>
+  registerServer: (payload: { name: string; hostname: string } & Partial<ServerSettingsPayload>) =>
     request<ServerCredentials>("/api/v1/admin/servers", {
       method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  updateServerSettings: (serverId: number, payload: ServerSettingsPayload) =>
+    request<{ server: ServerItem }>(`/api/v1/admin/servers/${serverId}`, {
+      method: "PATCH",
       body: JSON.stringify(payload),
     }),
   rotateToken: (serverId: number) =>

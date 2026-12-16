@@ -5,7 +5,7 @@ mod sets;
 
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{delete, get, post};
+use axum::routing::{delete, get, patch, post};
 use axum::{Json, Router};
 use serde_json::json;
 use tower_sessions::Session;
@@ -112,6 +112,10 @@ pub fn routes() -> Router<WebState> {
         .route(
             "/api/v1/admin/servers",
             get(servers::list_servers).post(servers::register_server),
+        )
+        .route(
+            "/api/v1/admin/servers/{id}",
+            patch(servers::update_server_settings),
         )
         .route(
             "/api/v1/admin/servers/{id}/rotate-token",

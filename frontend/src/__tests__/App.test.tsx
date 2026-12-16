@@ -1,4 +1,4 @@
-import { render, screen, fireEvent } from "@testing-library/react";
+import { render, screen, fireEvent, waitFor } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 import { LoginPage } from "../pages/LoginPage";
 import { DashboardPage } from "../pages/DashboardPage";
@@ -31,7 +31,7 @@ const sampleServers: ServerItem[] = [
     name: "web-01",
     hostname: "web-01.internal",
     ssh_port: 22,
-    ssh_knock_port: 54321,
+    ssh_knock_port: 2222,
     snmp_port: 161,
     enable_public_udp: false,
     enable_port_knock: true,
@@ -147,5 +147,77 @@ describe("Ironwall React Frontend", () => {
     const downloadLink = screen.getByRole("link", { name: /download nftables\.conf/i });
     expect(downloadLink).toHaveAttribute("href", "/api/v1/admin/servers/1/download");
     expect(screen.getByText(/sudo nft -c -f \/tmp\/nftables\.conf\.new/i)).toBeInTheDocument();
+  });
+
+  it("shows default ports and feature flags in Register Server modal", () => {
+    render(
+      <DashboardPage
+        servers={[]}
+        onRefresh={vi.fn()}
+        onNavigate={vi.fn()}
+        notify={vi.fn()}
+      />
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: /register first server/i }));
+    expect(screen.getByLabelText(/ssh port/i)).toHaveValue(22);
+    expect(screen.getByLabelText(/ssh knock port/i)).toHaveValue(2222);
+    expect(screen.getByLabelText(/snmp port/i)).toHaveValue(161);
+    expect(screen.getByLabelText(/port knocking/i)).toBeChecked();
+    expect(screen.getByLabelText(/trap auto-ban/i)).toBeChecked();
+    expect(screen.getByLabelText(/public udp/i)).not.toBeChecked();
+  });
+
+  it("displays port/flag summary and submits PATCH via Edit Settings modal", async () => {
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: true,
+      text: async () =>
+        JSON.stringify({
+          server: {
+            ...sampleServers[0],
+            ssh_port: 2202,
+            ssh_knock_port: 22220,
+            snmp_port: 1161,
+            enable_public_udp: true,
+          },
+        }),
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    const onRefresh = vi.fn().mockResolvedValue(undefined);
+    const notify = vi.fn();
+
+    render(
+      <DashboardPage
+        servers={sampleServers}
+        onRefresh={onRefresh}
+        onNavigate={vi.fn()}
+        notify={notify}
+      />
+    );
+
+    expect(screen.getByText(/ssh 22 · knock 2222 · snmp 161/i)).toBeInTheDocument();
+    expect(screen.getByText("Knock: ON")).toBeInTheDocument();
+    expect(screen.getByText("Trap-Ban: ON")).toBeInTheDocument();
+    expect(screen.getByText("Public UDP: OFF")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: /edit settings/i }));
+    expect(screen.getByText(/\/etc\/ssh\/sshd_config/i)).toBeInTheDocument();
+    expect(screen.getByText(/click/i)).toBeInTheDocument();
+
+    fireEvent.change(screen.getByLabelText(/ssh port/i), { target: { value: "2202" } });
+    fireEvent.change(screen.getByLabelText(/ssh knock port/i), { target: { value: "22220" } });
+    fireEvent.change(screen.getByLabelText(/snmp port/i), { target: { value: "1161" } });
+    fireEvent.click(screen.getByLabelText(/public udp/i));
+    fireEvent.click(screen.getByRole("button", { name: /save settings/i }));
+
+    await waitFor(() => {
+      expect(fetchMock).toHaveBeenCalledWith(
+        "/api/v1/admin/servers/1",
+        expect.objectContaining({
+          method: "PATCH",
+        })
+      );
+      expect(onRefresh).toHaveBeenCalled();
+    });
   });
 });
