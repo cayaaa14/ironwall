@@ -26,6 +26,7 @@ pub enum ApiError {
     Unauthorized(String),
     Forbidden(String),
     NotFound(String),
+    Conflict(String),
     Unprocessable(String),
     TooManyRequests(String),
     Internal(String),
@@ -45,6 +46,7 @@ impl IntoResponse for ApiError {
             Self::Unauthorized(msg) => (StatusCode::UNAUTHORIZED, msg),
             Self::Forbidden(msg) => (StatusCode::FORBIDDEN, msg),
             Self::NotFound(msg) => (StatusCode::NOT_FOUND, msg),
+            Self::Conflict(msg) => (StatusCode::CONFLICT, msg),
             Self::Unprocessable(msg) => (StatusCode::UNPROCESSABLE_ENTITY, msg),
             Self::TooManyRequests(msg) => (StatusCode::TOO_MANY_REQUESTS, msg),
             Self::Internal(msg) => {
@@ -118,6 +120,10 @@ pub fn routes() -> Router<WebState> {
             patch(servers::update_server_settings),
         )
         .route(
+            "/api/v1/admin/servers/{id}/clone",
+            post(servers::clone_server),
+        )
+        .route(
             "/api/v1/admin/servers/{id}/rotate-token",
             post(servers::rotate_server_token),
         )
@@ -138,7 +144,11 @@ pub fn routes() -> Router<WebState> {
             post(servers::rollback_server),
         )
         .route("/api/v1/admin/publish-all", post(servers::publish_all))
-        .route("/api/v1/admin/groups", get(servers::list_groups))
+        .route(
+            "/api/v1/admin/groups",
+            get(servers::list_groups).post(servers::create_group),
+        )
+        .route("/api/v1/admin/groups/{id}", delete(servers::delete_group))
         .route("/api/v1/admin/set-catalog", get(sets::set_catalog))
         .route(
             "/api/v1/admin/sets",

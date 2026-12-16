@@ -10,6 +10,8 @@ export interface ServerItem {
   id: number;
   name: string;
   hostname: string;
+  group_id: number | null;
+  group_name: string | null;
   ssh_port: number;
   ssh_knock_port: number;
   snmp_port: number;
@@ -23,6 +25,7 @@ export interface ServerItem {
 }
 
 export interface ServerSettingsPayload {
+  group_id?: number | null;
   ssh_port: number;
   ssh_knock_port: number;
   snmp_port: number;

@@ -699,3 +699,497 @@ async fn admin_api_server_settings_update_validation_preview_audit_and_default_k
     let logs = audit["logs"].as_array().unwrap();
     assert!(logs.iter().any(|l| l["action"] == "update_server_settings"));
 }
+
+#[tokio::test]
+async fn admin_api_server_groups_crud_assignment_preview_inheritance_and_safe_delete() {
+    let (_repo, app) = setup_app().await;
+    let (cookie, csrf) = login_json(&app).await;
+
+    // 1. Auth & CSRF enforcement on POST /api/v1/admin/groups
+    let unauth = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/admin/groups")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({ "name": "edge" }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+    let no_csrf = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/admin/groups")
+                .header(header::COOKIE, &cookie)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({ "name": "edge" }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(no_csrf.status(), StatusCode::FORBIDDEN);
+
+    // 2. Reject empty group name -> 422
+    let empty_grp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/admin/groups")
+                .header(header::COOKIE, &cookie)
+                .header("X-CSRF-Token", &csrf)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({ "name": "   " }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(empty_grp.status(), StatusCode::UNPROCESSABLE_ENTITY);
+
+    // 3. Create group -> 201
+    let create_grp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/admin/groups")
+                .header(header::COOKIE, &cookie)
+                .header("X-CSRF-Token", &csrf)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({ "name": "web-edge", "description": "Edge web nodes" }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(create_grp.status(), StatusCode::CREATED);
+    let grp_json = read_json(create_grp).await;
+    let group_id = grp_json["group"]["id"].as_i64().unwrap();
+    assert_eq!(grp_json["group"]["name"], "web-edge");
+
+    // 4. Reject duplicate group name -> 409
+    let dup_grp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/admin/groups")
+                .header(header::COOKIE, &cookie)
+                .header("X-CSRF-Token", &csrf)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({ "name": "web-edge" }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(dup_grp.status(), StatusCode::CONFLICT);
+
+    // 5. Add a group-scoped set entry (public_tcp_ports = 8443)
+    let add_grp_set = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/admin/sets")
+                .header(header::COOKIE, &cookie)
+                .header("X-CSRF-Token", &csrf)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "scope": "group",
+                        "scope_id": group_id,
+                        "set_name": "public_tcp_ports",
+                        "value": "8443",
+                        "action": "include",
+                        "label": "Alt HTTPS"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(add_grp_set.status(), StatusCode::CREATED);
+
+    // 6. Register server with group_id -> server inherits group entry in preview
+    let reg = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/admin/servers")
+                .header(header::COOKIE, &cookie)
+                .header("X-CSRF-Token", &csrf)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "name": "web-01",
+                        "hostname": "web-01.internal",
+                        "group_id": group_id
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(reg.status(), StatusCode::CREATED);
+    let server_id = read_json(reg).await["server_id"].as_i64().unwrap();
+
+    let list_after_reg = read_json(
+        app.clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/admin/servers")
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(list_after_reg["servers"][0]["group_id"], group_id);
+    assert_eq!(list_after_reg["servers"][0]["group_name"], "web-edge");
+
+    let preview_with_grp = read_json(
+        app.clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/api/v1/admin/servers/{server_id}/preview"))
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert!(preview_with_grp["rendered_conf"]
+        .as_str()
+        .unwrap()
+        .contains("8443"));
+
+    // 7. Unassign group via PATCH with group_id: null
+    let unassign = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PATCH)
+                .uri(format!("/api/v1/admin/servers/{server_id}"))
+                .header(header::COOKIE, &cookie)
+                .header("X-CSRF-Token", &csrf)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "ssh_port": 22,
+                        "ssh_knock_port": 2222,
+                        "snmp_port": 161,
+                        "enable_port_knock": true,
+                        "enable_trap_ban": true,
+                        "enable_public_udp": false,
+                        "group_id": null
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(unassign.status(), StatusCode::OK);
+    let unassign_json = read_json(unassign).await;
+    assert!(unassign_json["server"]["group_id"].is_null());
+    assert!(unassign_json["server"]["group_name"].is_null());
+
+    // Re-assign group before deleting group to test ON DELETE CASCADE / safe delete
+    let reassign = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PATCH)
+                .uri(format!("/api/v1/admin/servers/{server_id}"))
+                .header(header::COOKIE, &cookie)
+                .header("X-CSRF-Token", &csrf)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "ssh_port": 22,
+                        "ssh_knock_port": 2222,
+                        "snmp_port": 161,
+                        "enable_port_knock": true,
+                        "enable_trap_ban": true,
+                        "enable_public_udp": false,
+                        "group_id": group_id
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(reassign.status(), StatusCode::OK);
+
+    // 8. Delete group -> server's group_id becomes null cleanly
+    let del_grp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::DELETE)
+                .uri(format!("/api/v1/admin/groups/{group_id}"))
+                .header(header::COOKIE, &cookie)
+                .header("X-CSRF-Token", &csrf)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(del_grp.status(), StatusCode::OK);
+
+    let list_after_del = read_json(
+        app.oneshot(
+            Request::builder()
+                .uri("/api/v1/admin/servers")
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap(),
+    )
+    .await;
+    assert!(list_after_del["servers"][0]["group_id"].is_null());
+}
+
+#[tokio::test]
+async fn admin_api_clone_server_copies_profile_group_and_server_set_entries_atomically() {
+    let (_repo, app) = setup_app().await;
+    let (cookie, csrf) = login_json(&app).await;
+
+    // 1. Create a group and source server with custom ports, flags, and server-scoped set entry
+    let grp_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/admin/groups")
+                .header(header::COOKIE, &cookie)
+                .header("X-CSRF-Token", &csrf)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({ "name": "app-cluster" }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(grp_res.status(), StatusCode::CREATED);
+    let group_id = read_json(grp_res).await["group"]["id"].as_i64().unwrap();
+
+    let reg_src = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/admin/servers")
+                .header(header::COOKIE, &cookie)
+                .header("X-CSRF-Token", &csrf)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "name": "web01",
+                        "hostname": "web01.internal",
+                        "group_id": group_id,
+                        "ssh_port": 2202,
+                        "ssh_knock_port": 22220,
+                        "snmp_port": 1161,
+                        "enable_port_knock": true,
+                        "enable_trap_ban": false,
+                        "enable_public_udp": true
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(reg_src.status(), StatusCode::CREATED);
+    let src_json = read_json(reg_src).await;
+    let src_id = src_json["server_id"].as_i64().unwrap();
+    let src_token = src_json["server_token"].as_str().unwrap().to_string();
+
+    // Add a server-scoped set entry on web01
+    let add_srv_set = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/admin/sets")
+                .header(header::COOKIE, &cookie)
+                .header("X-CSRF-Token", &csrf)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "scope": "server",
+                        "scope_id": src_id,
+                        "set_name": "staff",
+                        "value": "198.51.100.42",
+                        "action": "include",
+                        "label": "Bastion IP"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(add_srv_set.status(), StatusCode::CREATED);
+
+    // 2. Clone web01 -> web02
+    let clone_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/api/v1/admin/servers/{src_id}/clone"))
+                .header(header::COOKIE, &cookie)
+                .header("X-CSRF-Token", &csrf)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({ "name": "web02", "hostname": "web02.internal" }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(clone_res.status(), StatusCode::CREATED);
+    let clone_json = read_json(clone_res).await;
+    let clone_id = clone_json["server_id"].as_i64().unwrap();
+    let clone_token = clone_json["server_token"].as_str().unwrap().to_string();
+    assert_ne!(clone_id, src_id);
+    assert!(clone_token.starts_with("iw_"));
+    assert_ne!(clone_token, src_token);
+    assert!(clone_json["pull_command"]
+        .as_str()
+        .unwrap()
+        .contains(&clone_token));
+
+    // 3. Verify cloned server inherited ports, flags, group, and server-scoped set entry
+    let servers_list = read_json(
+        app.clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/admin/servers")
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+    )
+    .await;
+    let cloned_srv = servers_list["servers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["id"] == clone_id)
+        .unwrap();
+    assert_eq!(cloned_srv["group_id"], group_id);
+    assert_eq!(cloned_srv["ssh_port"], 2202);
+    assert_eq!(cloned_srv["ssh_knock_port"], 22220);
+    assert_eq!(cloned_srv["snmp_port"], 1161);
+    assert_eq!(cloned_srv["enable_port_knock"], true);
+    assert_eq!(cloned_srv["enable_trap_ban"], false);
+    assert_eq!(cloned_srv["enable_public_udp"], true);
+
+    let clone_preview = read_json(
+        app.clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/api/v1/admin/servers/{clone_id}/preview"))
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert!(clone_preview["rendered_conf"]
+        .as_str()
+        .unwrap()
+        .contains("198.51.100.42"));
+
+    // 4. Modifying cloned server does NOT affect source server
+    let patch_clone = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PATCH)
+                .uri(format!("/api/v1/admin/servers/{clone_id}"))
+                .header(header::COOKIE, &cookie)
+                .header("X-CSRF-Token", &csrf)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "ssh_port": 2299,
+                        "ssh_knock_port": 22229,
+                        "snmp_port": 161,
+                        "enable_port_knock": false,
+                        "enable_trap_ban": true,
+                        "enable_public_udp": false,
+                        "group_id": null
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(patch_clone.status(), StatusCode::OK);
+
+    let servers_after = read_json(
+        app.clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/admin/servers")
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+    )
+    .await;
+    let src_after = servers_after["servers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["id"] == src_id)
+        .unwrap();
+    assert_eq!(src_after["ssh_port"], 2202);
+    assert_eq!(src_after["group_id"], group_id);
+
+    // 5. Audit log contains clone_server
+    let audit = read_json(
+        app.oneshot(
+            Request::builder()
+                .uri("/api/v1/admin/audit-logs?limit=20")
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap(),
+    )
+    .await;
+    assert!(audit["logs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|l| l["action"] == "clone_server"));
+}

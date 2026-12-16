@@ -94,12 +94,26 @@ export const api = {
       method: "PATCH",
       body: JSON.stringify(payload),
     }),
+  cloneServer: (serverId: number, payload: { name: string; hostname: string }) =>
+    request<ServerCredentials>(`/api/v1/admin/servers/${serverId}/clone`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
   rotateToken: (serverId: number) =>
     request<ServerCredentials>(
       `/api/v1/admin/servers/${serverId}/rotate-token`,
       { method: "POST" }
     ),
   listGroups: () => request<{ groups: GroupItem[] }>("/api/v1/admin/groups"),
+  createGroup: (payload: { name: string; description?: string | null }) =>
+    request<{ group: GroupItem }>("/api/v1/admin/groups", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  deleteGroup: (groupId: number) =>
+    request<{ deleted: boolean; id: number }>(`/api/v1/admin/groups/${groupId}`, {
+      method: "DELETE",
+    }),
   getSetCatalog: () =>
     request<{ sets: SetCatalogItem[] }>("/api/v1/admin/set-catalog"),
   listSets: () => request<{ entries: SetEntryItem[] }>("/api/v1/admin/sets"),

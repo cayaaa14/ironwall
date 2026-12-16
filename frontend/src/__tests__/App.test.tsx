@@ -30,6 +30,8 @@ const sampleServers: ServerItem[] = [
     id: 1,
     name: "web-01",
     hostname: "web-01.internal",
+    group_id: 7,
+    group_name: "edge-nodes",
     ssh_port: 22,
     ssh_knock_port: 2222,
     snmp_port: 161,
@@ -189,12 +191,14 @@ describe("Ironwall React Frontend", () => {
     render(
       <DashboardPage
         servers={sampleServers}
+        groups={sampleGroups}
         onRefresh={onRefresh}
         onNavigate={vi.fn()}
         notify={notify}
       />
     );
 
+    expect(screen.getByText("edge-nodes")).toBeInTheDocument();
     expect(screen.getByText(/ssh 22 · knock 2222 · snmp 161/i)).toBeInTheDocument();
     expect(screen.getByText("Knock: ON")).toBeInTheDocument();
     expect(screen.getByText("Trap-Ban: ON")).toBeInTheDocument();
@@ -218,6 +222,111 @@ describe("Ironwall React Frontend", () => {
         })
       );
       expect(onRefresh).toHaveBeenCalled();
+    });
+  });
+
+  it("manages Server Groups (create and delete with confirmation) in DashboardPage", async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce({
+        ok: true,
+        text: async () =>
+          JSON.stringify({
+            group: {
+              id: 8,
+              name: "db-tier",
+              description: "Database nodes",
+              created_at: 1765800000,
+            },
+          }),
+      })
+      .mockResolvedValueOnce({
+        ok: true,
+        text: async () => JSON.stringify({ deleted: true, id: 7 }),
+      });
+    vi.stubGlobal("fetch", fetchMock);
+    const onRefresh = vi.fn().mockResolvedValue(undefined);
+
+    render(
+      <DashboardPage
+        servers={sampleServers}
+        groups={sampleGroups}
+        onRefresh={onRefresh}
+        onNavigate={vi.fn()}
+        notify={vi.fn()}
+      />
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: /manage groups/i }));
+    expect(screen.getByLabelText(/group name/i)).toBeInTheDocument();
+
+    fireEvent.change(screen.getByLabelText(/group name/i), {
+      target: { value: "db-tier" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: /create group/i }));
+
+    await waitFor(() => {
+      expect(fetchMock).toHaveBeenCalledWith(
+        "/api/v1/admin/groups",
+        expect.objectContaining({ method: "POST" })
+      );
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: /^delete$/i }));
+    expect(screen.getByText(/delete group "edge-nodes"\?/i)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: /delete group/i }));
+
+    await waitFor(() => {
+      expect(fetchMock).toHaveBeenCalledWith(
+        "/api/v1/admin/groups/7",
+        expect.objectContaining({ method: "DELETE" })
+      );
+    });
+  });
+
+  it("clones a server and displays one-time pull credentials modal", async () => {
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: true,
+      text: async () =>
+        JSON.stringify({
+          server_id: 2,
+          server_name: "web-02",
+          hostname: "web-02.internal",
+          server_token: "iw_cloned_token_123",
+          pull_command: "curl -fsSL -H 'Authorization: Bearer iw_cloned_token_123' ...",
+        }),
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    const onRefresh = vi.fn().mockResolvedValue(undefined);
+
+    render(
+      <DashboardPage
+        servers={sampleServers}
+        groups={sampleGroups}
+        onRefresh={onRefresh}
+        onNavigate={vi.fn()}
+        notify={vi.fn()}
+      />
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: /^clone$/i }));
+    expect(screen.getByText(/clone server — web-01/i)).toBeInTheDocument();
+
+    fireEvent.change(screen.getByLabelText(/new server name/i), {
+      target: { value: "web-02" },
+    });
+    fireEvent.change(screen.getByLabelText(/new hostname/i), {
+      target: { value: "web-02.internal" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: /clone node/i }));
+
+    await waitFor(() => {
+      expect(fetchMock).toHaveBeenCalledWith(
+        "/api/v1/admin/servers/1/clone",
+        expect.objectContaining({ method: "POST" })
+      );
+      expect(screen.getByText(/server pull credentials — web-02/i)).toBeInTheDocument();
+      expect(screen.getByText("iw_cloned_token_123")).toBeInTheDocument();
     });
   });
 });
