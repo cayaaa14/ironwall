@@ -33,6 +33,7 @@ pub struct ServerConfig {
     pub database_url: String,
     pub auth: AuthConfig,
     pub google_oidc: Option<GoogleOidcConfig>,
+    pub public_url: Option<String>,
 }
 
 fn parse_csv(raw: Option<&String>) -> Vec<String> {
@@ -126,6 +127,11 @@ impl ServerConfig {
             _ => return Err(ServerConfigError::IncompleteGoogleOidc),
         };
 
+        let public_url = map
+            .get("IRONWALL_PUBLIC_URL")
+            .map(|s| s.trim().trim_end_matches('/').to_string())
+            .filter(|s| !s.is_empty());
+
         Ok(Self {
             bind_addr,
             database_url,
@@ -136,6 +142,7 @@ impl ServerConfig {
                 cookie_secure,
             },
             google_oidc,
+            public_url,
         })
     }
 }
@@ -148,7 +155,21 @@ pub fn build_combined_router(
     auth_config: AuthConfig,
     oidc: Option<Arc<dyn OidcProvider>>,
 ) -> Router {
+    build_combined_router_with_public_url(repo, rollout, auth_config, oidc, None)
+}
+
+/// Same as [`build_combined_router`], with an optional configured public origin URL
+/// (`IRONWALL_PUBLIC_URL`) used when generating agent pull commands.
+pub fn build_combined_router_with_public_url(
+    repo: Repository,
+    rollout: RolloutService,
+    auth_config: AuthConfig,
+    oidc: Option<Arc<dyn OidcProvider>>,
+    public_url: Option<String>,
+) -> Router {
     let pull_router = build_pull_router(PullState::new(repo.clone()));
-    let web_router = build_web_router(WebState::new(repo, rollout, auth_config, oidc));
+    let web_router = build_web_router(
+        WebState::new(repo, rollout, auth_config, oidc).with_public_url(public_url),
+    );
     pull_router.merge(web_router)
 }

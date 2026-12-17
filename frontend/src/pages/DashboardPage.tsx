@@ -206,6 +206,19 @@ function ServerSettingsFields({ idPrefix, groups, value, onChange }: ServerSetti
   );
 }
 
+const FALLBACK_PUBLIC_ORIGIN = "https://ironwall.example.internal";
+
+function resolvePullCommand(pullCommand: string): string {
+  if (
+    pullCommand.includes(FALLBACK_PUBLIC_ORIGIN) &&
+    typeof window !== "undefined" &&
+    window.location.origin
+  ) {
+    return pullCommand.split(FALLBACK_PUBLIC_ORIGIN).join(window.location.origin);
+  }
+  return pullCommand;
+}
+
 export function DashboardPage({
   servers,
   groups = [],
@@ -948,7 +961,7 @@ export function DashboardPage({
                 </span>
                 <button
                   type="button"
-                  onClick={() => copyText(credentials.pull_command, "cmd")}
+                  onClick={() => copyText(resolvePullCommand(credentials.pull_command), "cmd")}
                   className="inline-flex items-center gap-1.5 rounded-md bg-emerald-600 px-3 py-1 text-xs font-medium text-white hover:bg-emerald-500"
                 >
                   {copiedCmd ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
@@ -956,7 +969,7 @@ export function DashboardPage({
                 </button>
               </div>
               <pre className="overflow-x-auto rounded-lg border border-slate-800 bg-slate-950 p-3 text-xs text-emerald-300">
-                {credentials.pull_command}
+                {resolvePullCommand(credentials.pull_command)}
               </pre>
             </div>
 

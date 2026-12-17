@@ -3,7 +3,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
 
-use ironwall_server::app::{build_combined_router, ServerConfig};
+use ironwall_server::app::{build_combined_router_with_public_url, ServerConfig};
 use ironwall_server::auth::{
     create_admin_user, create_sso_admin_user, GoogleOidcProvider, OidcProvider,
 };
@@ -129,7 +129,8 @@ async fn run_daemon() -> Result<(), String> {
         }
     });
 
-    let app = build_combined_router(repo, rollout, config.auth, oidc);
+    let app =
+        build_combined_router_with_public_url(repo, rollout, config.auth, oidc, config.public_url);
     let listener = TcpListener::bind(config.bind_addr)
         .await
         .map_err(|e| format!("failed to bind {}: {e}", config.bind_addr))?;

@@ -1669,3 +1669,132 @@ async fn admin_api_preview_unpublished_indicator_and_download_source_modes() {
         .unwrap();
     assert_eq!(dl_bad.status(), StatusCode::UNPROCESSABLE_ENTITY);
 }
+
+#[tokio::test]
+async fn pull_command_uses_forwarded_proto_and_host_headers_for_register_clone_and_rotate() {
+    let (_repo, app) = setup_app().await;
+    let (cookie, csrf) = login_json(&app).await;
+
+    // 1. Register server with X-Forwarded-Proto: https and Host: fw.company.net
+    let reg = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/admin/servers")
+                .header(header::COOKIE, &cookie)
+                .header("X-CSRF-Token", &csrf)
+                .header("X-Forwarded-Proto", "https")
+                .header(header::HOST, "fw.company.net")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({ "name": "edge-01", "hostname": "edge-01.internal" }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(reg.status(), StatusCode::CREATED);
+    let reg_json = read_json(reg).await;
+    let server_id = reg_json["server_id"].as_i64().unwrap();
+    let reg_cmd = reg_json["pull_command"].as_str().unwrap();
+    assert!(
+        reg_cmd.contains("https://fw.company.net/api/v1/pull/nftables.conf"),
+        "expected dynamic origin in register pull_command, got: {reg_cmd}"
+    );
+    assert!(!reg_cmd.contains("ironwall.example.internal"));
+
+    // 2. Clone server with X-Forwarded-Proto: https and Host: fw.company.net:8443
+    let cloned = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/api/v1/admin/servers/{server_id}/clone"))
+                .header(header::COOKIE, &cookie)
+                .header("X-CSRF-Token", &csrf)
+                .header("X-Forwarded-Proto", "https")
+                .header(header::HOST, "fw.company.net:8443")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({ "name": "edge-02", "hostname": "edge-02.internal" }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(cloned.status(), StatusCode::CREATED);
+    let clone_json = read_json(cloned).await;
+    let clone_cmd = clone_json["pull_command"].as_str().unwrap();
+    assert!(
+        clone_cmd.contains("https://fw.company.net:8443/api/v1/pull/nftables.conf"),
+        "expected dynamic origin in clone pull_command, got: {clone_cmd}"
+    );
+    assert!(!clone_cmd.contains("ironwall.example.internal"));
+
+    // 3. Rotate token with Host only (no X-Forwarded-Proto, cookie_secure=false -> http)
+    let rotated = app
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/api/v1/admin/servers/{server_id}/rotate-token"))
+                .header(header::COOKIE, &cookie)
+                .header("X-CSRF-Token", &csrf)
+                .header(header::HOST, "localhost:8080")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(rotated.status(), StatusCode::OK);
+    let rot_json = read_json(rotated).await;
+    let rot_cmd = rot_json["pull_command"].as_str().unwrap();
+    assert!(
+        rot_cmd.contains("http://localhost:8080/api/v1/pull/nftables.conf"),
+        "expected http://localhost:8080 in rotate-token pull_command, got: {rot_cmd}"
+    );
+    assert!(!rot_cmd.contains("ironwall.example.internal"));
+}
+
+#[tokio::test]
+async fn pull_command_prefers_public_url_over_request_headers() {
+    let repo = Repository::connect("sqlite::memory:").await.unwrap();
+    repo.run_migrations().await.unwrap();
+    create_admin_user(&repo, "admin@example.com", "AdminPass!2026")
+        .await
+        .unwrap();
+    let rollout = RolloutService::new(repo.clone());
+    let app = ironwall_server::app::build_combined_router_with_public_url(
+        repo.clone(),
+        rollout,
+        AuthConfig::default_for_tests(),
+        None,
+        Some("https://fw.prod.internal/".to_string()),
+    );
+    let (cookie, csrf) = login_json(&app).await;
+
+    let reg = app
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/admin/servers")
+                .header(header::COOKIE, &cookie)
+                .header("X-CSRF-Token", &csrf)
+                .header("X-Forwarded-Proto", "http")
+                .header(header::HOST, "internal.local")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({ "name": "prod-01", "hostname": "prod-01.internal" }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(reg.status(), StatusCode::CREATED);
+    let reg_json = read_json(reg).await;
+    let reg_cmd = reg_json["pull_command"].as_str().unwrap();
+    assert!(
+        reg_cmd.contains("https://fw.prod.internal/api/v1/pull/nftables.conf"),
+        "expected IRONWALL_PUBLIC_URL with trimmed slash, got: {reg_cmd}"
+    );
+}

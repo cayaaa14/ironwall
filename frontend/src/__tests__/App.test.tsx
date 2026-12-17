@@ -497,4 +497,84 @@ describe("Ironwall React Frontend", () => {
       expect(onRefresh).toHaveBeenCalled();
     });
   });
+
+  it("uses dynamic origin fallback in credentials modal when backend returns placeholder URL, and preserves backend origin when valid", async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, "clipboard", {
+      value: { writeText },
+      configurable: true,
+    });
+
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce({
+        ok: true,
+        text: async () =>
+          JSON.stringify({
+            server_id: 3,
+            server_name: "db-01",
+            hostname: "db-01.internal",
+            server_token: "iw_reg_tok",
+            pull_command:
+              'curl -fsSL -H "Authorization: Bearer iw_reg_tok" \\\n  https://ironwall.example.internal/api/v1/pull/nftables.conf',
+          }),
+      })
+      .mockResolvedValueOnce({
+        ok: true,
+        text: async () =>
+          JSON.stringify({
+            server_id: 1,
+            server_name: "web-01",
+            hostname: "web-01.internal",
+            server_token: "iw_rot_tok",
+            pull_command:
+              'curl -fsSL -H "Authorization: Bearer iw_rot_tok" \\\n  https://fw.company.net/api/v1/pull/nftables.conf',
+          }),
+      });
+    vi.stubGlobal("fetch", fetchMock);
+
+    render(
+      <DashboardPage
+        servers={sampleServers}
+        groups={sampleGroups}
+        onRefresh={vi.fn().mockResolvedValue(undefined)}
+        onNavigate={vi.fn()}
+        notify={vi.fn()}
+      />
+    );
+
+    // 1. Register Server with placeholder backend URL -> falls back to window.location.origin
+    fireEvent.click(screen.getByRole("button", { name: /register server/i }));
+    fireEvent.change(screen.getByLabelText(/server name/i), {
+      target: { value: "db-01" },
+    });
+    fireEvent.change(screen.getByLabelText(/hostname/i), {
+      target: { value: "db-01.internal" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: /create node/i }));
+
+    const expectedOrigin = window.location.origin;
+    await waitFor(() => {
+      expect(
+        screen.getByText(new RegExp(`${expectedOrigin}/api/v1/pull/nftables\\.conf`))
+      ).toBeInTheDocument();
+    });
+    expect(screen.queryByText(/ironwall\.example\.internal/)).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: /copy command/i }));
+    expect(writeText).toHaveBeenCalledWith(
+      expect.stringContaining(`${expectedOrigin}/api/v1/pull/nftables.conf`)
+    );
+    fireEvent.click(screen.getByRole("button", { name: /^done$/i }));
+
+    // 2. Rotate Token with real backend origin -> preserves https://fw.company.net
+    fireEvent.click(screen.getByRole("button", { name: /^rotate$/i }));
+    fireEvent.click(screen.getByRole("button", { name: /^rotate token$/i }));
+
+    await waitFor(() => {
+      expect(
+        screen.getByText(/https:\/\/fw\.company\.net\/api\/v1\/pull\/nftables\.conf/)
+      ).toBeInTheDocument();
+    });
+  });
 });
