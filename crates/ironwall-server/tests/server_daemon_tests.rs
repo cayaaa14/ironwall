@@ -17,6 +17,7 @@ fn server_config_parses_defaults_and_custom_environment_variables() {
     assert_eq!(defaults.bind_addr.to_string(), "127.0.0.1:8080");
     assert!(defaults.auth.password_auth_enabled);
     assert!(defaults.google_oidc.is_none());
+    assert!(defaults.public_url.is_none());
 
     let mut env = HashMap::new();
     env.insert(
@@ -40,6 +41,10 @@ fn server_config_parses_defaults_and_custom_environment_variables() {
         "false".to_string(),
     );
     env.insert("IRONWALL_COOKIE_SECURE".to_string(), "true".to_string());
+    env.insert(
+        "IRONWALL_PUBLIC_URL".to_string(),
+        "https://fw.example.com/".to_string(),
+    );
     env.insert("GOOGLE_CLIENT_ID".to_string(), "cid-123".to_string());
     env.insert("GOOGLE_CLIENT_SECRET".to_string(), "csec-456".to_string());
     env.insert(
@@ -60,6 +65,7 @@ fn server_config_parses_defaults_and_custom_environment_variables() {
     );
     assert!(!cfg.auth.password_auth_enabled);
     assert!(cfg.auth.cookie_secure);
+    assert_eq!(cfg.public_url.as_deref(), Some("https://fw.example.com"));
     let oidc = cfg
         .google_oidc
         .expect("google oidc config should be present");

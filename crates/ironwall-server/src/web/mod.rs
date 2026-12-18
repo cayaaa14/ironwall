@@ -29,6 +29,7 @@ pub struct WebState {
     pub rollout: RolloutService,
     pub auth_config: AuthConfig,
     pub oidc: Option<Arc<dyn OidcProvider>>,
+    pub public_url: Option<String>,
     login_limiter: Arc<LoginRateLimiter>,
 }
 
@@ -44,8 +45,16 @@ impl WebState {
             rollout,
             auth_config,
             oidc,
+            public_url: None,
             login_limiter: Arc::new(LoginRateLimiter::default()),
         }
+    }
+
+    pub fn with_public_url(mut self, public_url: Option<String>) -> Self {
+        self.public_url = public_url
+            .map(|s| s.trim().trim_end_matches('/').to_string())
+            .filter(|s| !s.is_empty());
+        self
     }
 
     pub(crate) fn check_login_rate_limit(&self, key: &str) -> bool {

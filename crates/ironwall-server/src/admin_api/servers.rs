@@ -42,10 +42,55 @@ fn sanitize_filename_segment(raw: &str) -> String {
     }
 }
 
-fn build_pull_command(server_token: &str) -> String {
+const FALLBACK_PUBLIC_ORIGIN: &str = "https://ironwall.example.internal";
+
+fn is_valid_host_header(host: &str) -> bool {
+    !host.is_empty()
+        && !host
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '/' | '?' | '#' | '\\'))
+}
+
+fn resolve_public_origin(state: &WebState, headers: &HeaderMap) -> String {
+    if let Some(public_url) = state
+        .public_url
+        .as_deref()
+        .map(|s| s.trim().trim_end_matches('/'))
+        .filter(|s| !s.is_empty())
+    {
+        return public_url.to_string();
+    }
+
+    if let Some(host) = headers
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|h| is_valid_host_header(h))
+    {
+        let forwarded_proto = headers
+            .get("x-forwarded-proto")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|raw| raw.split(',').next())
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| matches!(s.as_str(), "http" | "https"));
+
+        let scheme = match forwarded_proto.as_deref() {
+            Some("https") => "https",
+            Some("http") => "http",
+            _ if state.auth_config.cookie_secure => "https",
+            _ => "http",
+        };
+        return format!("{scheme}://{host}");
+    }
+
+    FALLBACK_PUBLIC_ORIGIN.to_string()
+}
+
+fn build_pull_command(origin: &str, server_token: &str) -> String {
+    let base = origin.trim_end_matches('/');
     format!(
         r#"curl -fsSL -H "Authorization: Bearer {server_token}" \
-  https://ironwall.example.internal/api/v1/pull/nftables.conf \
+  {base}/api/v1/pull/nftables.conf \
   -o /tmp/nftables.conf.new && \
 sudo nft -c -f /tmp/nftables.conf.new && \
 sudo cp /etc/nftables.conf /etc/nftables.conf.bak && \
@@ -367,7 +412,8 @@ pub(super) async fn register_server(
         })
         .await;
 
-    let pull_command = build_pull_command(&raw_token);
+    let origin = resolve_public_origin(&state, &headers);
+    let pull_command = build_pull_command(&origin, &raw_token);
 
     Ok((
         StatusCode::CREATED,
@@ -507,7 +553,8 @@ pub(super) async fn clone_server(
         })
         .await;
 
-    let pull_command = build_pull_command(&raw_token);
+    let origin = resolve_public_origin(&state, &headers);
+    let pull_command = build_pull_command(&origin, &raw_token);
 
     Ok((
         StatusCode::CREATED,
@@ -560,7 +607,8 @@ pub(super) async fn rotate_server_token(
         })
         .await;
 
-    let pull_command = build_pull_command(&raw_token);
+    let origin = resolve_public_origin(&state, &headers);
+    let pull_command = build_pull_command(&origin, &raw_token);
 
     Ok(Json(ServerCredentialsResponse {
         server_id: server.id,
